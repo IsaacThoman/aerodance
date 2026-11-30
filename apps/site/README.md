@@ -179,7 +179,20 @@ The song bundle the captures play isn't in the repository.
 ## Deploying
 
 The build is static files with absolute paths (`/assets/…`), so serve `apps/site/dist` at the root
-of a host. It isn't deployed anywhere yet, and where it goes is still to decide: the game itself
+of a host. `Dockerfile` builds it and serves it with nginx on port 3000, from the repository root:
+
+```sh
+docker compose -f apps/site/compose.yaml -f apps/site/compose.local.yaml up --build -d
+# http://localhost:8083 (set SITE_PORT to change it)
+```
+
+For Coolify, add it as its own Docker Compose application with Compose file
+`/apps/site/compose.yaml` (base directory `/`) and give service `site`, port 3000, its domain, as
+Dance Studio does. The root `.dockerignore` leaves `apps/site` out of the game's image, so this
+build uses its own, `Dockerfile.dockerignore`, which takes only the root package files and
+`apps/site`. `nginx.conf` caches `/assets/` (named by content) for a year.
+
+It isn't deployed anywhere yet, and where it goes is still to decide: the game itself
 is at [aerodance.party](https://aerodance.party), and `site.config.ts` gives that address for both
 `site` and `play`. Before deploying, give the page and the game different addresses there, or
 "Play in your browser" will lead back to the page.

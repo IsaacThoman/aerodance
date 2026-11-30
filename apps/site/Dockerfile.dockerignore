@@ -1,0 +1,8 @@
+# Used instead of the root .dockerignore when building apps/site/Dockerfile: the build only needs
+# the root package files (for npm ci) and apps/site itself.
+*
+!package.json
+!package-lock.json
+!apps/site
+apps/site/dist
+apps/site/node_modules
