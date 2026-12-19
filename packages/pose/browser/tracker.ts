@@ -1,8 +1,8 @@
-import { finite, validatePoses } from '../choreography.ts';
+import { finite } from '../choreography.ts';
 import type { FrameSize, Landmark, PlayerCount, Point3 } from '../choreography.ts';
 import { isTrackedHand } from '../webcamRecord.ts';
 import type { LivePose, TrackedHand } from '../webcamRecord.ts';
-import { personAt, SLOT_FORGET_MS } from './hands.ts';
+import { SLOT_FORGET_MS } from './hands.ts';
 import type { PicturePoint } from './hands.ts';
 import { detectedConfidence } from './slots.ts';
 import type { DetectedLandmark } from './slots.ts';
@@ -37,10 +37,10 @@ import type { DetectedLandmark } from './slots.ts';
  * body, so they follow their person through all of this to the player's pose.
  */
 
-const TORSO = [11, 12, 23, 24];
 // Shoulders, elbows, wrists, hips, knees, ankles: what tells two people apart up close.
 const LIMBS = [11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28];
 const RELIABLE = 0.5;
+const PLACE_SEEN = 0.3;
 /**
  * A body whose size (its torso) is less than SQUASHED of the height of its head, torso and legs
  * is a squashed copy of somebody, not a person; so is one less than TINY the size of somebody
@@ -185,20 +185,41 @@ const handsOf = (hands: readonly TrackedHand[] | undefined) =>
 
 function measure(points: readonly DetectedLandmark[], looks: readonly number[] | null, aspect: number, now: number,
   world: readonly Point3[] | undefined, hands: readonly TrackedHand[] | undefined): Body | null {
-  const landmarks = points.map(p => ({ x: p.x, y: p.y, z: p.z, confidence: detectedConfidence(p) }));
-  try { validatePoses([{ playerId: 0, landmarks }]); } catch { return null; }
-  const [ls, rs, lh, rh] = TORSO.map(i => landmarks[i]);
-  const torsoJoints = [ls, rs, lh, rh].filter(reliable).length;
+  if (points.length !== 33) return null;
+  const landmarks = new Array<Landmark>(33);
+  let top = Infinity, bottom = -Infinity;
+  for (let i = 0; i < 33; i++) {
+    const p = points[i];
+    if (!p || !finite(p.x) || !finite(p.y) || !finite(p.z)) return null;
+    const c = detectedConfidence(p);
+    if (c !== null && (!finite(c) || c < 0 || c > 1)) return null;
+    landmarks[i] = { x: p.x, y: p.y, z: p.z, confidence: c };
+    if ((i < 13 || i > 22) && c !== null && c >= RELIABLE) {
+      if (p.y < top) top = p.y;
+      if (p.y > bottom) bottom = p.y;
+    }
+  }
+  const ls = landmarks[11], rs = landmarks[12], lh = landmarks[23], rh = landmarks[24];
+  const torsoJoints = (reliable(ls) ? 1 : 0) + (reliable(rs) ? 1 : 0) + (reliable(lh) ? 1 : 0) + (reliable(rh) ? 1 : 0);
   if (torsoJoints < 3) return null;
   const torso = Math.hypot((ls.x + rs.x - lh.x - rh.x) / 2 * aspect, (ls.y + rs.y - lh.y - rh.y) / 2);
   const shoulders = Math.hypot((ls.x - rs.x) * aspect, ls.y - rs.y);
   // (On real people it's about a third, and above a tenth even bending deep; the model can make
   // a collapsed torso of what's left of somebody hidden from it, with their legs spread below.)
-  const [top, bottom] = landmarks.filter((p, i) => (i < 13 || i > 22) && reliable(p)).reduce(([lo, hi], p) => [Math.min(lo, p.y), Math.max(hi, p.y)], [Infinity, -Infinity]);
-  if (Math.max(torso, shoulders / 0.75) < SQUASHED * (bottom - top)) return null;
+  const size = Math.max(torso, shoulders / 0.75);
+  if (size < SQUASHED * (bottom - top)) return null;
+  const limbs = new Array<{ x: number; y: number } | null>(LIMBS.length);
+  for (let i = 0; i < LIMBS.length; i++) {
+    const l = landmarks[LIMBS[i]];
+    limbs[i] = reliable(l) ? { x: l.x * aspect, y: l.y } : null;
+  }
   return { landmarks, sure: torsoJoints === 4, x: (ls.x + rs.x + lh.x + rh.x) / 4 * aspect, y: (ls.y + rs.y + lh.y + rh.y) / 4, top, bottom,
-    scale: Math.max(torso, shoulders / 0.75, 0.01), looks, world: worldOf(world), hands: handsOf(hands), seen: now, chain: 0, hits: 1, extra: 0, since: now,
-    limbs: LIMBS.map(i => reliable(landmarks[i]) ? { x: landmarks[i].x * aspect, y: landmarks[i].y } : null) };
+    scale: Math.max(size, 0.01), looks, world: worldOf(world), hands: handsOf(hands), seen: now, chain: 0, hits: 1, extra: 0, since: now, limbs };
+}
+
+function isFound(found: Map<number, Body>, body: Body): boolean {
+  for (const v of found.values()) if (v === body) return true;
+  return false;
 }
 
 /** Whether two results are one person: their joints mostly in the same places. */
@@ -256,8 +277,8 @@ export class PlayerTracker {
   /** Everyone in the last few results, to know who has been seen before. */
   recent: Body[] = [];
   chains = 0;
-  /** Pairs of players ("a,b", a < b) that overlapped, and when they last did. */
-  tangled = new Map<string, number>();
+  /** Pairs of players ((a << 2) | b, a < b) that overlapped, and when they last did. */
+  tangled = new Map<number, number>();
   /** Each tangled player's size when they became tangled. */
   tangleSizes = new Map<number, number>();
   /** Whether the players have been numbered in line-up order yet. */
@@ -320,13 +341,22 @@ export class PlayerTracker {
    * took) can't be a player. A player is nobody's bystander.
    */
   witness(bodies: Body[], found: Map<number, Body>, now: number) {
-    const players = [...found.values()];
-    for (const body of players) body.extra = 0;
+    for (const body of found.values()) body.extra = 0;
     if (!found.size || !this.players.every((p, id) => found.has(id) || !p.track || now - p.track.seen > 2 * FRESH_MS)) return;
-    const places = this.players.flatMap((p, id) => [...(!found.has(id) && p.track ? [p.place, p.home] : []), ...(p.former ? [p.former.place] : [])]);
+    const places: number[] = [];
+    for (let id = 0; id < this.players.length; id++) {
+      const p = this.players[id];
+      if (!found.has(id) && p.track) places.push(p.place, p.home);
+      if (p.former) places.push(p.former.place);
+    }
     for (const body of bodies) {
-      if (players.includes(body) || players.some(f => distance(f, body) <= CLOSE * Math.max(f.scale, body.scale))) continue;
-      if (places.every(x => Math.abs(body.x - x) / body.scale > NEAR)) body.extra++;
+      if (isFound(found, body)) continue;
+      let overlaps = false;
+      for (const f of found.values()) if (distance(f, body) <= CLOSE * Math.max(f.scale, body.scale)) { overlaps = true; break; }
+      if (overlaps) continue;
+      let far = true;
+      for (let i = 0; i < places.length; i++) if (Math.abs(body.x - places[i]) / body.scale <= NEAR) { far = false; break; }
+      if (far) body.extra++;
     }
   }
 
@@ -443,8 +473,24 @@ export class PlayerTracker {
    * person nearest where they stood, so the hands follow who the tracker says each player is.
    */
   places(now: number): (PicturePoint | null)[] {
-    return this.players.map(p => p.track && now - p.track.seen <= SLOT_FORGET_MS
-      ? personAt(p.track.body.landmarks.map(l => ({ x: l.x, y: l.y, visibility: l.confidence ?? 1 })), 1, 1) : null);
+    const out: (PicturePoint | null)[] = new Array(this.players.length);
+    for (let i = 0; i < this.players.length; i++) {
+      const track = this.players[i].track;
+      if (!track || now - track.seen > SLOT_FORGET_MS) { out[i] = null; continue; }
+      const lm = track.body.landmarks;
+      const ls = lm[11], rs = lm[12];
+      if ((ls.confidence ?? 1) >= PLACE_SEEN && (rs.confidence ?? 1) >= PLACE_SEEN) {
+        out[i] = { x: (ls.x + rs.x) / 2, y: (ls.y + rs.y) / 2 };
+        continue;
+      }
+      const lh = lm[23], rh = lm[24];
+      if ((lh.confidence ?? 1) >= PLACE_SEEN && (rh.confidence ?? 1) >= PLACE_SEEN) {
+        out[i] = { x: (lh.x + rh.x) / 2, y: (lh.y + rh.y) / 2 };
+        continue;
+      }
+      out[i] = null;
+    }
+    return out;
   }
 
   /** Whether two players' looks are known and differ enough to tell them apart. */
@@ -498,7 +544,7 @@ export class PlayerTracker {
    * nobody follows does (for a while), takes that somebody instead.
    */
   reclaim(found: Map<number, Body>, bodies: Body[], now: number) {
-    const loose = bodies.filter(b => b.sure && b.looks && ![...found.values()].includes(b));
+    const loose = bodies.filter(b => b.sure && b.looks && !isFound(found, b));
     for (const [id, body] of [...found]) {
       const p = this.players[id];
       if (!body.looks || !p.looks || p.samples < LOOKS_SAMPLES) { p.claims.clear(); continue; }
@@ -534,7 +580,7 @@ export class PlayerTracker {
       if (!former) continue;
       if (now - former.at > RESTORE_MS) { p.former = null; continue; }
       const holder = found.get(id);
-      const back = bodies.filter(b => b.sure && ![...found.values()].includes(b) && b.since > former.at - SEEN_GAP_MS
+      const back = bodies.filter(b => b.sure && !isFound(found, b) && b.since > former.at - SEEN_GAP_MS
         && Math.abs(b.x - former.place) / b.scale <= RETURN && Math.abs(Math.log(b.scale / former.scale)) <= GROWTH)
         .sort((a, b) => Math.abs(a.x - former.place) - Math.abs(b.x - former.place))[0];
       // Standing there, not walking past (a result the model misses them in doesn't count either way).
@@ -555,14 +601,19 @@ export class PlayerTracker {
 
   /** Notes which players overlap now (or vanished just now beside someone), and who stands clear. */
   tangle(found: Map<number, Body>, now: number) {
-    for (const [key, at] of this.tangled) if (now - at > TANGLE_MS) this.tangled.delete(key);
-    for (const id of this.tangleSizes.keys()) if (![...this.tangled.keys()].some(key => key.split(',').includes(String(id)))) this.tangleSizes.delete(id);
+    let tangledMask = 0;
+    for (const [key, at] of this.tangled) {
+      if (now - at > TANGLE_MS) this.tangled.delete(key);
+      else tangledMask |= (1 << (key >> 2)) | (1 << (key & 3));
+    }
+    for (const id of this.tangleSizes.keys()) if (!(tangledMask & (1 << id))) this.tangleSizes.delete(id);
     for (let a = 0; a < this.playerCount; a++) for (let b = a + 1; b < this.playerCount; b++) {
       const pa = this.at(a, found), pb = this.at(b, found);
       if (!pa || !pb || (!found.has(a) && !found.has(b))) continue;
       if (!found.has(a) || !found.has(b)) { const gone = this.players[found.has(a) ? b : a].track!; if (now - gone.seen > 2 * FRESH_MS) continue; }
       if (distance(pa, pb) < CLOSE * Math.max(pa.scale, pb.scale)) {
-        this.tangled.set(`${a},${b}`, now);
+        this.tangled.set((a << 2) | b, now);
+        tangledMask |= (1 << a) | (1 << b);
         if (!this.tangleSizes.has(a)) this.tangleSizes.set(a, pa.scale);
         if (!this.tangleSizes.has(b)) this.tangleSizes.set(b, pb.scale);
       }
@@ -575,7 +626,7 @@ export class PlayerTracker {
         const there = other === id ? undefined : found.get(other) ?? (q.track && now - q.track.seen <= 2 * FRESH_MS ? q.track.body : undefined);
         return !there || apart(body, there);
       });
-      if (!clear || [...this.tangled.keys()].some(key => key.split(',').includes(String(id)))) { p.slowSince = null; continue; }
+      if (!clear || (tangledMask & (1 << id))) { p.slowSince = null; continue; }
       p.place = body.x;
       const track = p.track;
       if (track && Math.hypot(track.vx, track.vy) * 1000 / body.scale > PLACE_SPEED) p.slowSince = null;
@@ -595,9 +646,10 @@ export class PlayerTracker {
    * looks when those differ clearly, otherwise in the left-to-right order they stood in before.
    */
   untangle(found: Map<number, Body>) {
+    if (!this.tangled.size) return;
     const groups: number[][] = [];
     for (const key of this.tangled.keys()) {
-      const [a, b] = key.split(',').map(Number);
+      const a = key >> 2, b = key & 3;
       const joined = groups.filter(g => g.includes(a) || g.includes(b));
       for (const g of joined) groups.splice(groups.indexOf(g), 1);
       groups.push([...new Set([a, b, ...joined.flat()])]);
@@ -606,7 +658,9 @@ export class PlayerTracker {
       if (!group.every(id => found.has(id))) continue;
       const bodies = group.map(id => found.get(id)!);
       if (!bodies.every((a, i) => bodies.every((b, j) => i === j || apart(a, b)))) continue;
-      for (const key of [...this.tangled.keys()]) if (key.split(',').some(id => group.includes(Number(id)))) this.tangled.delete(key);
+      let groupMask = 0;
+      for (const id of group) groupMask |= 1 << id;
+      for (const key of this.tangled.keys()) if (groupMask & ((1 << (key >> 2)) | (1 << (key & 3)))) this.tangled.delete(key);
       const before = group.map(id => this.tangleSizes.get(id));
       for (const id of group) this.tangleSizes.delete(id);
       const unalike = (sizes: readonly (number | undefined)[]) => sizes.every((a, i) => a !== undefined && sizes.every((b, j) => i === j || Math.abs(Math.log(a / b!)) > Math.log(DEPTH_RATIO)));

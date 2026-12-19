@@ -49,6 +49,23 @@ export const PAIRS: readonly (readonly [number, number])[] = [[1,4],[2,5],[3,6],
 const ORIGINS: readonly LandmarkOrigin[] = ['measured','resampled','edited','gap-repaired','missing-confidence'];
 const KEPT_ORIGINS: readonly LandmarkOrigin[] = ['edited','gap-repaired','missing-confidence'];
 export const copy = <T>(value: T): T => structuredClone(value);
+export function copyLandmarks(landmarks: readonly Landmark[]): Landmark[] {
+  const n = landmarks.length, out = new Array<Landmark>(n);
+  for (let i = 0; i < n; i++) {
+    const p = landmarks[i];
+    out[i] = { x: p.x, y: p.y, z: p.z, confidence: p.confidence };
+  }
+  return out;
+}
+export function copyQuality(q: PoseQuality, playerId = q.playerId): PoseQuality {
+  return { playerId, landmarkOrigins: q.landmarkOrigins.slice(), scoreEligible: q.scoreEligible.slice(), reviewed: q.reviewed };
+}
+function copySnapshot(poses: readonly Pose[], quality?: readonly PoseQuality[]): PoseSnapshot {
+  const outPoses = new Array<Pose>(poses.length);
+  for (let i = 0; i < poses.length; i++) outPoses[i] = { playerId: poses[i].playerId, landmarks: copyLandmarks(poses[i].landmarks) };
+  const outQuality = quality ? quality.map(q => copyQuality(q)) : qualityFor(outPoses);
+  return { poses: outPoses, quality: outQuality };
+}
 export const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
 export const clamp = (n: number, a: number, b: number) => Math.min(b, Math.max(a, n));
 /** Narrowing helpers for validating untrusted JSON. */
@@ -106,8 +123,8 @@ export function sampleSnapshot(samples: readonly AnyTimedPoses[], timeMs: number
   let lo = 0, hi = samples.length - 1;
   while (lo < hi) { const mid = Math.ceil((lo + hi) / 2); if (at(mid) <= timeMs) lo = mid; else hi = mid - 1; }
   const a = samples[lo], b: AnyTimedPoses | undefined = samples[lo + 1];
-  if (Math.abs(at(lo)-timeMs)<1e-5) return copy({ poses: a.poses, quality: a.quality || qualityFor(a.poses) });
-  if (b&&Math.abs(at(lo + 1)-timeMs)<1e-5) return copy({ poses: b.poses, quality: b.quality || qualityFor(b.poses) });
+  if (Math.abs(at(lo)-timeMs)<1e-5) return copySnapshot(a.poses, a.quality);
+  if (b&&Math.abs(at(lo + 1)-timeMs)<1e-5) return copySnapshot(b.poses, b.quality);
   if (!b || at(lo + 1) - at(lo) > maxGap) return { poses: [], quality: [] };
   return interpolatePoses(a, b, (timeMs - at(lo)) / (at(lo + 1) - at(lo)));
 }
@@ -133,10 +150,17 @@ export function interpolatePoses(a: { poses: Pose[]; quality?: PoseQuality[] }, 
 export const interpolatedOrigin = (a: LandmarkOrigin, b: LandmarkOrigin): LandmarkOrigin =>
   KEPT_ORIGINS.includes(a) ? a : KEPT_ORIGINS.includes(b) ? b : 'resampled';
 export function mirrorPose<T extends { landmarks: Landmark[] }>(pose: T): T {
-  const result = copy(pose);
-  result.landmarks.forEach(p => { p.x = 1-p.x; });
-  for (const [a,b] of PAIRS) [result.landmarks[a],result.landmarks[b]] = [result.landmarks[b],result.landmarks[a]];
-  return result;
+  const n = pose.landmarks.length, landmarks = new Array<Landmark>(n);
+  for (let i = 0; i < n; i++) {
+    const p = pose.landmarks[i];
+    landmarks[i] = { x: 1 - p.x, y: p.y, z: p.z, confidence: p.confidence };
+  }
+  for (const [a, b] of PAIRS) {
+    const tmp = landmarks[a];
+    landmarks[a] = landmarks[b];
+    landmarks[b] = tmp;
+  }
+  return { ...pose, landmarks };
 }
 const positive = (v: unknown) => finite(v) && v > 0;
 export function assertChoreography(data: unknown): asserts data is Choreography {

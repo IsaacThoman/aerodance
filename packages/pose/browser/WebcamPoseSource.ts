@@ -3,7 +3,7 @@ import type { PoseModelId } from './models.ts';
 import { PlayerTracker } from './tracker.ts';
 import { evenTiles } from './tiles.ts';
 import { MAX_HAND_PEOPLE } from './hands.ts';
-import { detailHands, validateWebcamRecord } from '../webcamRecord.ts';
+import { detailHands } from '../webcamRecord.ts';
 import type { HandTracking, PoseDetail, WebcamRecord } from '../webcamRecord.ts';
 import { isPlayerCount } from '../choreography.ts';
 import type { CaptureInput, PlayerCount } from '../choreography.ts';
@@ -176,6 +176,7 @@ export class WebcamPoseSource {
   video: HTMLVideoElement | null = null;
   /** The camera's picture turned upright, while it's turned (turned isn't 0). */
   canvas: HTMLCanvasElement | null = null;
+  canvasCtx: CanvasRenderingContext2D | null = null;
   turned = 0;
   /** Which way the running camera faces ('user', 'environment'; unknown for some). */
   facing: string | undefined;
@@ -249,11 +250,15 @@ export class WebcamPoseSource {
   }
   /** Turns the video's current picture upright into canvas (turned must not be 0). */
   drawTurned(video: HTMLVideoElement) {
-    const canvas = this.canvas ??= this.createCanvas();
+    if (!this.canvas) {
+      this.canvas = this.createCanvas();
+      this.canvasCtx = this.canvas.getContext('2d');
+    }
+    const canvas = this.canvas;
     const w = video.videoWidth, h = video.videoHeight, sideways = this.turned % 180 !== 0;
     const cw = sideways ? h : w, ch = sideways ? w : h;
     if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
-    const g = canvas.getContext('2d');
+    const g = this.canvasCtx ??= canvas.getContext('2d');
     if (!g) return;
     g.setTransform(1, 0, 0, 1, cw / 2, ch / 2);
     g.rotate(this.turned * Math.PI / 180);
@@ -563,15 +568,25 @@ export class WebcamPoseSource {
     const frameAgeMs = receivedBrowserTimeMs - pending.frameBrowserTimeMs;
     // How fast results come, the ones too old to use too.
     this.resultTimes.push(receivedBrowserTimeMs);
-    this.resultTimes = this.resultTimes.filter(time => receivedBrowserTimeMs - time <= 2000);
+    let drop = 0;
+    while (drop < this.resultTimes.length && receivedBrowserTimeMs - this.resultTimes[drop] > 2000) drop++;
+    if (drop > 0) this.resultTimes.splice(0, drop);
     const poseHz = this.resultTimes.length > 1 ? (this.resultTimes.length - 1) * 1000 / Math.max(1, receivedBrowserTimeMs - this.resultTimes[0]) : 0;
     // Never let a slow result revive expired player readiness or contaminate a take.
     if (frameAgeMs >= 500) { this.dropped++; this.publish({ snapshot: null, message: 'Tracking is too slow. Try Lite or another camera.' }); return; }
     try {
-      const record = validateWebcamRecord({ schema: 'aerodance.webcam-record', schemaVersion: 1, type: 'pose',
-        sessionId: this.sessionId, seq: pending.seq, playerCount: this.playerCount, input: this.input,
+      const input = this.input;
+      if (!input || !Number.isSafeInteger(input.width) || input.width < 1 || !Number.isSafeInteger(input.height) || input.height < 1 ||
+        !(pending.frameBrowserTimeMs >= 0 && Number.isFinite(pending.frameBrowserTimeMs) &&
+          receivedBrowserTimeMs >= pending.frameBrowserTimeMs && Number.isFinite(receivedBrowserTimeMs) &&
+          pending.mediaTimeMs >= 0 && Number.isFinite(pending.mediaTimeMs))) {
+        throw Error('Invalid webcam capture record');
+      }
+      // PlayerTracker.update already validates every landmark, world point and hand it emits.
+      const record: WebcamRecord = { schema: 'aerodance.webcam-record', schemaVersion: 1, type: 'pose',
+        sessionId: this.sessionId, seq: pending.seq, playerCount: this.playerCount, input,
         modelId: this.view.model, mediaTimeMs: pending.mediaTimeMs, frameBrowserTimeMs: pending.frameBrowserTimeMs, resultBrowserTimeMs: receivedBrowserTimeMs,
-        timingMethod: 'browser-frame-observation', poses: this.input ? this.tracker.update(data.landmarks, this.input, pending.frameBrowserTimeMs, data.looks, this.extras(data)) : [] });
+        timingMethod: 'browser-frame-observation', poses: this.tracker.update(data.landmarks, input, pending.frameBrowserTimeMs, data.looks, this.extras(data)) };
       this.players = record.poses.length;
       clearTimeout(this.startupTimeout);
       this.completed++;

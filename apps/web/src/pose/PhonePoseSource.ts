@@ -174,6 +174,7 @@ export class PhonePoseSource implements PoseSource {
   decodeFrame: (jpeg: ArrayBuffer) => Promise<PreviewFrame>;
   /** The phone's picture, while it sends one, and when its last frame arrived. */
   remoteVideo: HTMLVideoElement | null = null;
+  remoteFrameCallback: number | null = null;
   /** ...or, relayed, its latest still picture (and whether the next is still decoding). */
   remoteFrame: PreviewFrame | null = null;
   decoding = false;
@@ -578,7 +579,12 @@ export class PhonePoseSource implements PoseSource {
     this.link = null;
     this.remoteFrame?.close?.();
     this.remoteFrame = null;
-    if (this.remoteVideo) { this.remoteVideo.srcObject = null; this.remoteVideo.remove?.(); }
+    if (this.remoteVideo) {
+      if (this.remoteFrameCallback != null) this.remoteVideo.cancelVideoFrameCallback?.(this.remoteFrameCallback);
+      this.remoteVideo.ontimeupdate = null;
+      this.remoteVideo.srcObject = null; this.remoteVideo.remove?.();
+    }
+    this.remoteFrameCallback = null;
     this.remoteVideo = null;
     this.videoAt = -Infinity;
     this.clock.reset();
@@ -591,6 +597,10 @@ export class PhonePoseSource implements PoseSource {
   /** Plays the phone's video track, noting each frame as it arrives. */
   showVideo(track: MediaStreamTrack) {
     const video = this.remoteVideo ?? this.createVideo();
+    if (this.remoteFrameCallback != null) {
+      video.cancelVideoFrameCallback?.(this.remoteFrameCallback);
+      this.remoteFrameCallback = null;
+    }
     this.remoteVideo = video;
     video.muted = true; video.playsInline = true; video.srcObject = new MediaStream([track]);
     if (video.style && !video.isConnected) {
@@ -602,9 +612,9 @@ export class PhonePoseSource implements PoseSource {
     const frame = () => {
       if (this.remoteVideo !== video) return;
       this.videoAt = this.now();
-      video.requestVideoFrameCallback(frame);
+      this.remoteFrameCallback = video.requestVideoFrameCallback(frame);
     };
-    if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(frame);
+    if (video.requestVideoFrameCallback) this.remoteFrameCallback = video.requestVideoFrameCallback(frame);
     else video.ontimeupdate = () => { if (this.remoteVideo === video) this.videoAt = this.now(); };
   }
 
@@ -664,7 +674,9 @@ export class PhonePoseSource implements PoseSource {
     this.emit({ record: local, receivedBrowserTimeMs: now, captureBrowserTimeMs: frame, timing });
     this.lastPose = now;
     this.arrivals.push(now);
-    this.arrivals = this.arrivals.filter((t) => now - t <= 2000);
+    let drop = 0;
+    while (drop < this.arrivals.length && now - this.arrivals[drop] > 2000) drop++;
+    if (drop > 0) this.arrivals.splice(0, drop);
     const poseHz = this.arrivals.length > 1 ? (this.arrivals.length - 1) * 1000 / Math.max(1, now - this.arrivals[0]) : 0;
     this.publish({ status: 'connected', snapshot: local, frame: { width: record.input.width, height: record.input.height }, timing,
       stats: { poseHz, inferenceMs: this.phone?.inferenceMs ?? null, clockUncertaintyMs: timing.uncertaintyMs }, message: this.describe() });

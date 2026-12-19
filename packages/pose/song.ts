@@ -1,4 +1,4 @@
-import { MAX_PLAYERS, assertChoreography, copy, finite, isArray, isObject, isPlayerCount } from './choreography.ts';
+import { MAX_PLAYERS, assertChoreography, copyLandmarks, copyQuality, finite, isArray, isObject, isPlayerCount } from './choreography.ts';
 import type { Choreography, ChoreographyCoordinates, ChoreographyTrack, PlayerCount, PoseSnapshot, TrackCalibration } from './choreography.ts';
 import { decodePoseFile, encodePoseFile, framesFromSamples, quantizeConfidence, sampleFrames, sparseSamples } from './binary.ts';
 import type { PoseFrames, PoseMarker, SongHeader, TrackHeader } from './binary.ts';
@@ -118,6 +118,7 @@ export interface SongFolder {
   read(path: string): Promise<Uint8Array<ArrayBuffer>>;
 }
 const MAX_METADATA_BYTES = 1024 * 1024, MAX_ASSET_BYTES = 128 * 1024 * 1024;
+const decoder = new TextDecoder(), fatalDecoder = new TextDecoder('utf-8', { fatal: true });
 /**
  * The catalog entry for an exported song folder named `name`, checking its metadata, that every
  * file it plays is listed in checksums.json at its real size, and song.json's own checksum. The
@@ -128,10 +129,16 @@ export async function catalogEntry(name: string, folder: SongFolder): Promise<Ca
     if (await folder.size(path) > MAX_METADATA_BYTES) throw Error(`Metadata exceeds size limit: ${path}`);
     return folder.read(path);
   };
-  const bytes = await json('song.json');
-  const song = validateSong(JSON.parse(new TextDecoder().decode(bytes)));
+  const [songResult, checksumsResult] = await Promise.all([
+    json('song.json').then(value => ({ ok: true as const, value }), error => ({ ok: false as const, error })),
+    json('checksums.json').then(value => ({ ok: true as const, value }), error => ({ ok: false as const, error })),
+  ]);
+  if (!songResult.ok) throw songResult.error;
+  const bytes = songResult.value;
+  const song = validateSong(JSON.parse(decoder.decode(bytes)));
   if (song.songId !== name) throw Error('Folder name must match songId');
-  const checksums: unknown = JSON.parse(new TextDecoder().decode(await json('checksums.json')));
+  if (!checksumsResult.ok) throw checksumsResult.error;
+  const checksums: unknown = JSON.parse(decoder.decode(checksumsResult.value));
   if (!isObject(checksums) || checksums.schema !== 'aerodance.checksums' || checksums.schemaVersion !== 1 || !isArray(checksums.files) || !checksums.files.every(isObject)) throw Error('Invalid checksums manifest');
   const entries = checksums.files;
   const required = ['song.json', song.audio.path, song.choreography.path, ...(song.performance ? [song.performance.path] : []), ...(song.cover ? [song.cover.path] : [])];
@@ -234,7 +241,7 @@ export function songChoreographyFromTimeline(timeline: SongTimeline, extras: { m
 export function validateSongChoreography(song: unknown, bytes: Uint8Array): SongChoreography {
   assertSong(song);
   if (song.choreography.schemaVersion === 1) {
-    const timeline: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+    const timeline: unknown = JSON.parse(fatalDecoder.decode(bytes));
     assertSongTimeline(song, timeline);
     require(timeline.tracks.length === dancersOf(song), 'Song/choreography dancers mismatch');
     return songChoreographyFromTimeline(timeline);
@@ -277,11 +284,24 @@ export function sampleSong(bundle: SongBundle, songTimeMs: number, cast: Cast): 
   require(isPlayerCount(cast.length) && isCast(cast, cast.length, bundle.choreography.tracks.length), 'Invalid cast');
   const { poses, quality } = sampleDancers(bundle, songTimeMs);
   const snapshot: PoseSnapshot = { poses: [], quality: [] };
-  cast.forEach((dancer, playerId) => {
-    const pose = poses.find(p => p.playerId === dancer), q = quality.find(p => p.playerId === dancer);
-    if (!pose || !q) return;
-    snapshot.poses.push({ playerId, landmarks: copy(pose.landmarks) });
-    snapshot.quality.push({ ...copy(q), playerId });
-  });
+  let claimed = 0;
+  for (let playerId = 0; playerId < cast.length; playerId++) {
+    const dancer = cast[playerId];
+    let idx = -1;
+    for (let i = 0; i < poses.length; i++) if (poses[i].playerId === dancer) { idx = i; break; }
+    if (idx < 0) continue;
+    const pose = poses[idx];
+    const q = quality[idx]?.playerId === dancer ? quality[idx] : quality.find(v => v.playerId === dancer);
+    if (!q) continue;
+    const bit = 1 << dancer;
+    if (claimed & bit) {
+      snapshot.poses.push({ playerId, landmarks: copyLandmarks(pose.landmarks) });
+      snapshot.quality.push(copyQuality(q, playerId));
+    } else {
+      claimed |= bit;
+      snapshot.poses.push({ playerId, landmarks: pose.landmarks });
+      snapshot.quality.push({ playerId, landmarkOrigins: q.landmarkOrigins, scoreEligible: q.scoreEligible, reviewed: q.reviewed });
+    }
+  }
   return snapshot;
 }

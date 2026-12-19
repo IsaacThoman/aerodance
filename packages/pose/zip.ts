@@ -1,66 +1,89 @@
 // Portable ZIPs: deterministic stored exports and bounded stored/deflated imports. Dance Studio
 // writes and reads them; the game reads exported songs with them (apps/web/src/songs/customSongs.ts).
 const encoder = new TextEncoder(), decoder = new TextDecoder();
-const table = Array.from({ length: 256 }, (_, i) => {
+const t0 = new Uint32Array(256), t1 = new Uint32Array(256), t2 = new Uint32Array(256), t3 = new Uint32Array(256);
+for (let i = 0; i < 256; i++) {
   let n = i;
   for (let j = 0; j < 8; j++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1;
-  return n >>> 0;
-});
+  t0[i] = n >>> 0;
+}
+for (let i = 0; i < 256; i++) {
+  t1[i] = (t0[i] >>> 8) ^ t0[t0[i] & 0xff];
+  t2[i] = (t1[i] >>> 8) ^ t0[t1[i] & 0xff];
+  t3[i] = (t2[i] >>> 8) ^ t0[t2[i] & 0xff];
+}
 function crc(bytes: Uint8Array) {
-  let n = 0xffffffff;
-  for (const byte of bytes) n = table[(n ^ byte) & 255] ^ (n >>> 8);
+  let n = 0xffffffff, i = 0;
+  const len = bytes.length, end4 = len - 3;
+  while (i < end4) {
+    n = t3[(n ^ bytes[i]) & 0xff] ^ t2[((n >>> 8) ^ bytes[i + 1]) & 0xff] ^
+      t1[((n >>> 16) ^ bytes[i + 2]) & 0xff] ^ t0[((n >>> 24) ^ bytes[i + 3]) & 0xff];
+    i += 4;
+  }
+  while (i < len) n = t0[(n ^ bytes[i++]) & 0xff] ^ (n >>> 8);
   return (n ^ 0xffffffff) >>> 0;
 }
 export function safePath(name: string): boolean {
   return name.length > 0 && name.length <= 240 && !/[\\\0:]/.test(name) &&
     name.split("/").every(p => p && p !== "." && p !== "..");
 }
-function concat(parts: Uint8Array[]): Uint8Array<ArrayBuffer> {
-  const bytes = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
-  let offset = 0;
-  for (const part of parts) { bytes.set(part, offset); offset += part.length; }
-  return bytes;
-}
 export function makeZip(files: ReadonlyMap<string, Uint8Array>): Uint8Array<ArrayBuffer> {
   if (files.size > 500) throw Error("Too many archive entries");
-  const local: Uint8Array[] = [], central: Uint8Array[] = [];
-  let offset = 0;
+  const entries: { filename: Uint8Array; data: Uint8Array; checksum: number; offset: number }[] = [];
+  let localSize = 0, centralSize = 0;
   for (const [name, data] of files) {
     if (!safePath(name)) throw Error("Unsafe archive path");
-    const filename = encoder.encode(name), checksum = crc(data);
-    const h = new Uint8Array(30), v = new DataView(h.buffer);
-    v.setUint32(0, 0x04034b50, true); v.setUint16(4, 20, true);
-    v.setUint16(6, 0x800, true); v.setUint16(12, 33, true);
-    v.setUint32(14, checksum, true); v.setUint32(18, data.length, true);
-    v.setUint32(22, data.length, true); v.setUint16(26, filename.length, true);
-    local.push(h, filename, data);
-    const c = new Uint8Array(46), d = new DataView(c.buffer);
-    d.setUint32(0, 0x02014b50, true); d.setUint16(4, 20, true);
-    d.setUint16(6, 20, true); d.setUint16(8, 0x800, true); d.setUint16(14, 33, true);
-    d.setUint32(16, checksum, true); d.setUint32(20, data.length, true);
-    d.setUint32(24, data.length, true); d.setUint16(28, filename.length, true);
-    d.setUint32(42, offset, true); central.push(c, filename);
-    offset += h.length + filename.length + data.length;
+    const filename = encoder.encode(name);
+    entries.push({ filename, data, checksum: crc(data), offset: localSize });
+    localSize += 30 + filename.length + data.length;
+    centralSize += 46 + filename.length;
   }
-  const directory = concat(central), end = new Uint8Array(22), e = new DataView(end.buffer);
-  e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.size, true);
-  e.setUint16(10, files.size, true); e.setUint32(12, directory.length, true); e.setUint32(16, offset, true);
-  return concat([...local, directory, end]);
+  const out = new Uint8Array(localSize + centralSize + 22), v = new DataView(out.buffer);
+  let at = 0;
+  for (const { filename, data, checksum } of entries) {
+    v.setUint32(at, 0x04034b50, true); v.setUint16(at + 4, 20, true);
+    v.setUint16(at + 6, 0x800, true); v.setUint16(at + 12, 33, true);
+    v.setUint32(at + 14, checksum, true); v.setUint32(at + 18, data.length, true);
+    v.setUint32(at + 22, data.length, true); v.setUint16(at + 26, filename.length, true);
+    at += 30;
+    out.set(filename, at); at += filename.length;
+    out.set(data, at); at += data.length;
+  }
+  for (const { filename, data, checksum, offset } of entries) {
+    v.setUint32(at, 0x02014b50, true); v.setUint16(at + 4, 20, true);
+    v.setUint16(at + 6, 20, true); v.setUint16(at + 8, 0x800, true); v.setUint16(at + 14, 33, true);
+    v.setUint32(at + 16, checksum, true); v.setUint32(at + 20, data.length, true);
+    v.setUint32(at + 24, data.length, true); v.setUint16(at + 28, filename.length, true);
+    v.setUint32(at + 42, offset, true);
+    at += 46;
+    out.set(filename, at); at += filename.length;
+  }
+  v.setUint32(at, 0x06054b50, true); v.setUint16(at + 8, entries.length, true);
+  v.setUint16(at + 10, entries.length, true); v.setUint32(at + 12, centralSize, true); v.setUint32(at + 16, localSize, true);
+  return out;
 }
 async function inflate(source: Uint8Array, size: number): Promise<Uint8Array> {
-  const stream = new Blob([new Uint8Array(source)]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
-  const reader = stream.getReader(), parts: Uint8Array[] = [];
+  const ds = new DecompressionStream("deflate-raw");
+  const writer = ds.writable.getWriter(), reader = ds.readable.getReader();
+  const out = new Uint8Array(size);
   let total = 0;
+  const chunk = source.buffer instanceof ArrayBuffer ? (source as Uint8Array<ArrayBuffer>) : new Uint8Array(source);
+  const writing = writer.write(chunk).then(() => writer.close());
+  writing.catch(() => {});
   try {
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
+      if (total + value.length > size) throw Error("Archive exceeds expanded limit");
+      out.set(value, total);
       total += value.length;
-      if (total > size) throw Error("Archive exceeds expanded limit");
-      parts.push(value);
     }
-    return concat(parts);
-  } finally { await reader.cancel().catch(() => {}); }
+    await writing;
+    return total === size ? out : out.subarray(0, total);
+  } finally {
+    await reader.cancel().catch(() => {});
+    await writer.abort().catch(() => {});
+  }
 }
 export async function readZip(bytes: Uint8Array, maxBytes = 256 * 1024 * 1024): Promise<Map<string, Uint8Array>> {
   if (bytes.length > maxBytes || bytes.length < 22) throw Error("Invalid/oversized ZIP");

@@ -131,7 +131,11 @@ let runningMode: PoseRunningMode = 'VIDEO';
 let looksCanvas: OffscreenCanvasRenderingContext2D | null = null;
 /** The WASM files and the delegate the pose model got, for the hand model later. */
 let files: Fileset | undefined;
+let wasmSourceUrl = '';
+let wasmBlobUrl = '';
 let delegate: PoseDelegate = 'GPU';
+/** Verified hand model bytes, kept across setDetail changes so toggling hands doesn't re-fetch/hash 7.8 MB. */
+let handModelCache: { url: string; hash: string; buffer: ArrayBuffer } | null = null;
 /** The detail: whether world landmarks are kept, and the hand model asked for. */
 let world = false;
 let handModel: HandModelRequest | null = null;
@@ -261,6 +265,48 @@ async function zoomed(z: NonNullable<typeof zoom>, bitmap: ImageBitmap, timestam
 const errorMessage = (error: unknown) => typeof error === 'object' && error !== null && 'message' in error && typeof error.message === 'string' ? error.message : '';
 const point = ({ x, y, z }: Point3): Point3 => ({ x, y, z });
 
+async function loadSharedWasm(resolved: Fileset): Promise<Fileset> {
+  if (wasmBlobUrl && wasmSourceUrl === resolved.wasmBinaryPath) return { ...resolved, wasmBinaryPath: wasmBlobUrl };
+  const binary = await fetch(resolved.wasmBinaryPath);
+  if (!binary.ok) throw Error(`WASM download failed (HTTP ${binary.status})`);
+  if (wasmBlobUrl) URL.revokeObjectURL(wasmBlobUrl);
+  wasmSourceUrl = resolved.wasmBinaryPath;
+  wasmBlobUrl = URL.createObjectURL(new Blob([await binary.arrayBuffer()], { type: 'application/wasm' }));
+  return { ...resolved, wasmBinaryPath: wasmBlobUrl };
+}
+
+/** Resolves parallel ImageBitmap crops, closing every fulfilled bitmap if any rejects. */
+async function allBitmaps(promises: readonly (Promise<ImageBitmap> | ImageBitmap)[]): Promise<ImageBitmap[]> {
+  const settled = await Promise.allSettled(promises);
+  const bitmaps: ImageBitmap[] = [];
+  let firstError: unknown;
+  for (const r of settled) {
+    if (r.status === 'fulfilled') bitmaps.push(r.value);
+    else if (firstError === undefined) firstError = r.reason;
+  }
+  if (firstError !== undefined) {
+    for (const b of bitmaps) b.close();
+    throw firstError;
+  }
+  return bitmaps;
+}
+
+/** Creates count landmarkers in parallel, closing any settled ones if one throws. */
+async function createAll<T extends { close(): void }>(count: number, factory: (index: number) => Promise<T>): Promise<T[]> {
+  const settled = await Promise.allSettled(Array.from({ length: count }, (_, i) => factory(i)));
+  const made: T[] = [];
+  let firstError: unknown;
+  for (const r of settled) {
+    if (r.status === 'fulfilled') made.push(r.value);
+    else if (firstError === undefined) firstError = r.reason;
+  }
+  if (firstError !== undefined) {
+    for (const item of made) item.close();
+    throw firstError;
+  }
+  return made;
+}
+
 async function download(url: string, hash: string) {
   const response = await fetch(url);
   if (!response.ok) throw Error(`Model download failed (HTTP ${response.status})`);
@@ -311,65 +357,30 @@ function cutFor(points: readonly NormalizedLandmark[], side: HandSide, width: nu
  * trackbench's ping-pong scenes this finds the hand in 0.59 of the dim two-player scene's frames
  * where it found 0.25, and changes nothing in normal light.
  */
-const LEVELS = { high: 0.98, dark: 160, gain: 4, gamma: 0.45 } as const;
+const LEVELS = { high: 0.98, dark: 160, gain: 4, gamma: 0.45, probe: 32 } as const;
+const levelCounts = new Uint32Array(256);
+const levelLut = new Uint8ClampedArray(256);
+let probeLevels: OffscreenCanvasRenderingContext2D | null | undefined;
 let levels: OffscreenCanvasRenderingContext2D | null | undefined;
 function brightened(picture: ImageBitmap): ImageBitmap | ImageData {
+  probeLevels ??= new OffscreenCanvas(LEVELS.probe, LEVELS.probe).getContext('2d', { willReadFrequently: true });
+  if (!probeLevels) return picture;
+  probeLevels.drawImage(picture, 0, 0, LEVELS.probe, LEVELS.probe);
+  const probePx = probeLevels.getImageData(0, 0, LEVELS.probe, LEVELS.probe).data;
+  levelCounts.fill(0);
+  for (let i = 0; i < probePx.length; i += 4) levelCounts[(probePx[i] * 77 + probePx[i + 1] * 150 + probePx[i + 2] * 29) >> 8]++;
+  let bright = 255;
+  const threshold = LEVELS.high * (LEVELS.probe * LEVELS.probe);
+  for (let v = 0, sum = 0; v < 256; v++) { sum += levelCounts[v]; if (sum >= threshold) { bright = v; break; } }
+  if (bright >= LEVELS.dark) return picture;
   levels ??= new OffscreenCanvas(CUT_PIXELS, CUT_PIXELS).getContext('2d', { willReadFrequently: true });
   if (!levels) return picture;
   levels.drawImage(picture, 0, 0);
   const image = levels.getImageData(0, 0, CUT_PIXELS, CUT_PIXELS), px = image.data;
-  const counts = new Uint32Array(256);
-  for (let i = 0; i < px.length; i += 4) counts[(px[i] * 77 + px[i + 1] * 150 + px[i + 2] * 29) >> 8]++;
-  let bright = 255;
-  for (let v = 0, sum = 0; v < 256; v++) { sum += counts[v]; if (sum >= LEVELS.high * (px.length / 4)) { bright = v; break; } }
-  if (bright >= LEVELS.dark) return picture;
   const gain = Math.min(LEVELS.gain, 255 / Math.max(1, bright));
-  const lut = new Uint8ClampedArray(256);
-  for (let v = 0; v < 256; v++) lut[v] = 255 * Math.min(1, (v * gain) / 255) ** LEVELS.gamma;
-  for (let i = 0; i < px.length; i += 4) { px[i] = lut[px[i]]; px[i + 1] = lut[px[i + 1]]; px[i + 2] = lut[px[i + 2]]; }
+  for (let v = 0; v < 256; v++) levelLut[v] = 255 * Math.min(1, (v * gain) / 255) ** LEVELS.gamma;
+  for (let i = 0; i < px.length; i += 4) { px[i] = levelLut[px[i]]; px[i + 1] = levelLut[px[i + 1]]; px[i + 2] = levelLut[px[i + 2]]; }
   return image;
-}
-
-/**
- * The hands at one person's wrists in this frame, by the slot's landmarkers (following them in
- * VIDEO mode, or looking afresh), none nearer another person's wrists (`others`, in pixels) than
- * their own.
- */
-async function findHands(bitmap: ImageBitmap, points: readonly NormalizedLandmark[], timestampMs: number, landmarkers: HandSlot['landmarkers'], sides: readonly HandSide[], video: boolean, others: readonly PicturePoint[] = []): Promise<TrackedHand[]> {
-  const { width, height } = bitmap;
-  const found: { side: HandSide; landmarks: TrackedHand['landmarks']; world: Point3[]; named: HandSide; score: number }[] = [];
-  for (const side of sides) {
-    const landmarker = landmarkers[side];
-    if (!landmarker) continue;
-    const cut = cutFor(points, side, width, height);
-    if (!cut) continue;
-    // A cut past the picture's edge is padded, so it stays square.
-    const picture = await createImageBitmap(bitmap, Math.round(cut.x), Math.round(cut.y), Math.round(cut.size), Math.round(cut.size), { resizeWidth: CUT_PIXELS, resizeHeight: CUT_PIXELS });
-    try {
-      const input = brightened(picture);
-      const result = video ? landmarker.detectForVideo(input, timestampMs) : landmarker.detect(input);
-      // The hand nearest the pose's wrist (the other hand may be in the cut too).
-      const wrist = points[JOINTS[side].wrist];
-      let best = -1, bestD = Infinity;
-      result.landmarks.forEach((hand, i) => {
-        const d = Math.hypot(cut.x + hand[0].x * cut.size - wrist.x * width, cut.y + hand[0].y * cut.size - wrist.y * height);
-        if (d < bestD) { bestD = d; best = i; }
-      });
-      if (best < 0 || bestD >= cut.size * 0.45) continue;
-      // The person beside them's hand, reaching into this cut.
-      const at = { x: cut.x + result.landmarks[best][0].x * cut.size, y: cut.y + result.landmarks[best][0].y * cut.size };
-      if (!ownHand(at, { x: wrist.x * width, y: wrist.y * height }, others)) continue;
-      const named = result.handedness[best]?.[0];
-      found.push({
-        side, named: NAMED[named?.categoryName ?? ''] ?? side, score: named?.score ?? 0,
-        landmarks: result.landmarks[best].map(p => ({ x: (cut.x + p.x * cut.size) / width, y: (cut.y + p.y * cut.size) / height, z: (p.z * cut.size) / width, confidence: null })),
-        world: result.worldLandmarks[best].map(point),
-      });
-    } finally { picture.close(); }
-  }
-  // score says how sure it is of the side the hand ends up on.
-  const wrists = Object.fromEntries((['left', 'right'] as const).flatMap(side => { const w = points[JOINTS[side].wrist]; return (w.visibility ?? 1) >= SEEN ? [[side, w]] : []; }));
-  return onTheirSides(found, sides.length, wrists, width / height).map(({ side, landmarks, world, named, score }) => ({ side, landmarks, world, score: named === side ? score : 1 - score }));
 }
 
 /** The hand landmarkers for the people and sides asked for (see Hands), from the hand model (the delegate the pose model got, or the CPU if that fails). */
@@ -381,32 +392,26 @@ async function loadHands(model: HandModelRequest): Promise<Hands> {
   const shared = (['left', 'right'] as const).filter((side) => sides.some((s) => s.includes(side)));
   const slotSides = video ? sides : [shared];
   const count = slotSides.flat().length;
-  const buffer = await download(model.modelUrl, model.modelHash);
-  // As for the strips, the WASM binary is fetched once for all of them.
-  let wasm = '';
-  const made: HandLandmarker[] = [];
-  try {
-    const binary = await fetch(files.wasmBinaryPath);
-    if (!binary.ok) throw Error(`WASM download failed (HTTP ${binary.status})`);
-    wasm = URL.createObjectURL(new Blob([await binary.arrayBuffer()], { type: 'application/wasm' }));
-    const from = { ...files, wasmBinaryPath: wasm };
-    const create = (d: PoseDelegate) => HandLandmarker.createFromOptions({ ...from, wasmLoaderPath: `${from.wasmLoaderPath}?hands=${handsMade++}` }, {
-      baseOptions: { modelAssetBuffer: new Uint8Array(buffer), delegate: d }, canvas: new OffscreenCanvas(1, 1), runningMode: video ? 'VIDEO' : 'IMAGE', numHands: 1,
-      minHandDetectionConfidence: 0.4, minHandPresenceConfidence: 0.4, minTrackingConfidence: 0.4,
-    });
-    const all = async (d: PoseDelegate) => { for (let i = made.length; i < count; i++) made.push(await create(d)); };
-    try { await all(delegate); } catch (error) {
-      if (delegate === 'CPU') throw error;
-      for (const l of made.splice(0)) l.close();
-      await all('CPU');
-    }
-    let next = 0;
-    const slots = slotSides.map((own): HandSlot => ({ landmarkers: Object.fromEntries(own.map((side) => [side, made[next++]])), at: null, seen: -Infinity }));
-    return { sides, video, slots };
-  } catch (error) {
-    for (const l of made) l.close();
-    throw error;
-  } finally { if (wasm) URL.revokeObjectURL(wasm); }
+  let buffer: ArrayBuffer;
+  if (handModelCache && handModelCache.url === model.modelUrl && handModelCache.hash === model.modelHash) {
+    buffer = handModelCache.buffer;
+  } else {
+    buffer = await download(model.modelUrl, model.modelHash);
+    handModelCache = { url: model.modelUrl, hash: model.modelHash, buffer };
+  }
+  const wasmFiles = files;
+  const create = (d: PoseDelegate) => HandLandmarker.createFromOptions({ ...wasmFiles, wasmLoaderPath: `${wasmFiles.wasmLoaderPath}?hands=${handsMade++}` }, {
+    baseOptions: { modelAssetBuffer: new Uint8Array(buffer), delegate: d }, canvas: new OffscreenCanvas(1, 1), runningMode: video ? 'VIDEO' : 'IMAGE', numHands: 1,
+    minHandDetectionConfidence: 0.4, minHandPresenceConfidence: 0.4, minTrackingConfidence: 0.4,
+  });
+  let made: HandLandmarker[];
+  try { made = await createAll(count, () => create(delegate)); } catch (error) {
+    if (delegate === 'CPU') throw error;
+    made = await createAll(count, () => create('CPU'));
+  }
+  let next = 0;
+  const slots = slotSides.map((own): HandSlot => ({ landmarkers: Object.fromEntries(own.map((side) => [side, made[next++]])), at: null, seen: -Infinity }));
+  return { sides, video, slots };
 }
 const closeLandmarkers = ({ slots }: Hands) => { for (const slot of slots) for (const l of Object.values(slot.landmarkers)) l.close(); };
 function closeHands() {
@@ -428,23 +433,80 @@ async function findAllHands(bitmap: ImageBitmap, people: readonly NormalizedLand
   const at = people.map((points) => personAt(points, width, height));
   const ranks = playerRanks(at);
   const found: TrackedHand[][] = people.map(() => []);
-  if (!running.video) {
-    for (const [i, points] of people.entries()) {
-      const sides = running.sides[ranks[i]];
-      if (sides) found[i] = await findHands(bitmap, points, timestampMs, running.slots[0].landmarkers, sides, false, others(i));
-    }
-    return found;
+  let order: number[] | null = null;
+  if (running.video) {
+    // Each slot's player where the tracker last saw them, or (from a page that doesn't say) where this
+    // slot's person was last seen here.
+    const known = places ? running.slots.map((_, i) => { const p = places[i]; return p ? { x: p.x * width, y: p.y * height } : null; })
+      : running.slots.map((slot) => (timestampMs - slot.seen <= SLOT_FORGET_MS ? slot.at : null));
+    order = slotsFor(known, at, width * 0.25, ranks, lined);
   }
-  // Each slot's player where the tracker last saw them, or (from a page that doesn't say) where this
-  // slot's person was last seen here.
-  const known = places ? running.slots.map((_, i) => { const p = places[i]; return p ? { x: p.x * width, y: p.y * height } : null; })
-    : running.slots.map((slot) => (timestampMs - slot.seen <= SLOT_FORGET_MS ? slot.at : null));
-  const order = slotsFor(known, at, width * 0.25, ranks, lined);
-  for (const [i, points] of people.entries()) {
-    const slot = running.slots[order[i]];
-    if (!slot) continue;
-    found[i] = await findHands(bitmap, points, timestampMs, slot.landmarkers, running.sides[order[i]], true, others(i));
-    if (at[i]) { slot.at = at[i]; slot.seen = timestampMs; }
+  const personSides: (readonly HandSide[] | undefined)[] = people.map((_, i) => {
+    if (!running.video) return running.sides[ranks[i]];
+    const slotIdx = order![i];
+    return running.slots[slotIdx] ? running.sides[slotIdx] : undefined;
+  });
+  const jobs: { person: number; side: HandSide; landmarker: HandLandmarker; cut: NonNullable<ReturnType<typeof cutFor>>; bitmap: Promise<ImageBitmap> }[] = [];
+  for (let i = 0; i < people.length; i++) {
+    const sides = personSides[i];
+    if (!sides) continue;
+    const landmarkers = running.video ? running.slots[order![i]].landmarkers : running.slots[0].landmarkers;
+    for (const side of sides) {
+      const landmarker = landmarkers[side];
+      if (!landmarker) continue;
+      const cut = cutFor(people[i], side, width, height);
+      if (!cut) continue;
+      // A cut past the picture's edge is padded, so it stays square.
+      jobs.push({
+        person: i, side, landmarker, cut,
+        bitmap: createImageBitmap(bitmap, Math.round(cut.x), Math.round(cut.y), Math.round(cut.size), Math.round(cut.size), { resizeWidth: CUT_PIXELS, resizeHeight: CUT_PIXELS }),
+      });
+    }
+  }
+  const pictures = jobs.length ? await allBitmaps(jobs.map(j => j.bitmap)) : [];
+  const perPerson: { side: HandSide; landmarks: TrackedHand['landmarks']; world: Point3[]; named: HandSide; score: number }[][] = people.map(() => []);
+  try {
+    for (let j = 0; j < jobs.length; j++) {
+      const { person, side, landmarker, cut } = jobs[j];
+      const points = people[person];
+      const input = brightened(pictures[j]);
+      const result = running.video ? landmarker.detectForVideo(input, timestampMs) : landmarker.detect(input);
+      // The hand nearest the pose's wrist (the other hand may be in the cut too).
+      const wrist = points[JOINTS[side].wrist];
+      let best = -1, bestD = Infinity;
+      result.landmarks.forEach((hand, k) => {
+        const d = Math.hypot(cut.x + hand[0].x * cut.size - wrist.x * width, cut.y + hand[0].y * cut.size - wrist.y * height);
+        if (d < bestD) { bestD = d; best = k; }
+      });
+      if (best < 0 || bestD >= cut.size * 0.45) continue;
+      // The person beside them's hand, reaching into this cut.
+      const handAt = { x: cut.x + result.landmarks[best][0].x * cut.size, y: cut.y + result.landmarks[best][0].y * cut.size };
+      if (!ownHand(handAt, { x: wrist.x * width, y: wrist.y * height }, others(person))) continue;
+      const named = result.handedness[best]?.[0];
+      perPerson[person].push({
+        side, named: NAMED[named?.categoryName ?? ''] ?? side, score: named?.score ?? 0,
+        landmarks: result.landmarks[best].map(p => ({ x: (cut.x + p.x * cut.size) / width, y: (cut.y + p.y * cut.size) / height, z: (p.z * cut.size) / width, confidence: null })),
+        world: result.worldLandmarks[best].map(point),
+      });
+    }
+  } finally {
+    for (const p of pictures) p.close();
+  }
+  for (let i = 0; i < people.length; i++) {
+    const sides = personSides[i];
+    if (!sides) continue;
+    const points = people[i];
+    const lw = points[JOINTS.left.wrist], rw = points[JOINTS.right.wrist];
+    const personWrists: Partial<Record<HandSide, PicturePoint>> = {};
+    if ((lw.visibility ?? 1) >= SEEN) personWrists.left = lw;
+    if ((rw.visibility ?? 1) >= SEEN) personWrists.right = rw;
+    // score says how sure it is of the side the hand ends up on.
+    found[i] = onTheirSides(perPerson[i], sides.length, personWrists, width / height)
+      .map(({ side, landmarks, world, named, score }) => ({ side, landmarks, world, score: named === side ? score : 1 - score }));
+    if (running.video && at[i]) {
+      const slot = running.slots[order![i]];
+      slot.at = at[i]; slot.seen = timestampMs;
+    }
   }
   return found;
 }
@@ -457,7 +519,8 @@ scope.onmessage = async ({ data }) => {
       looksCanvas = data.looks ? new OffscreenCanvas(1, 1).getContext('2d', { willReadFrequently: true }) : null;
       if (!['IMAGE', 'VIDEO'].includes(runningMode)) throw Error('Invalid pose running mode');
       if (!await FilesetResolver.isSimdSupported()) throw Error('Pose tracking requires a browser with WebAssembly SIMD support. Update your browser.');
-      files = await FilesetResolver.forVisionTasks(data.wasmUrl, true);
+      // Fetch the WASM binary (13 MB) once per worker and share its Blob URL across every landmarker (tiles, search, zoom, hands).
+      files = await loadSharedWasm(await FilesetResolver.forVisionTasks(data.wasmUrl, true));
       const buffer = await download(data.modelUrl, data.modelHash);
       delegate = 'GPU';
       let fallback = '';
@@ -475,29 +538,25 @@ scope.onmessage = async ({ data }) => {
       // same URL doesn't run it again.
       let made = 0;
       const wasmFiles = files;
-      const create = (delegate: PoseDelegate, numPoses = data.playerCount, from = wasmFiles, mode: PoseRunningMode = runningMode) => PoseLandmarker.createFromOptions(
-        made++ ? { ...from, wasmLoaderPath: `${from.wasmLoaderPath}?landmarker=${made - 1}` } : from, {
-        baseOptions: { modelAssetBuffer: new Uint8Array(buffer), delegate },
-        canvas: new OffscreenCanvas(1, 1), runningMode: mode, numPoses,
-        minPoseDetectionConfidence: 0.5, minPosePresenceConfidence: 0.5, minTrackingConfidence: 0.5,
-        outputSegmentationMasks: false,
-      });
+      const create = (delegate: PoseDelegate, numPoses = data.playerCount, from = wasmFiles, mode: PoseRunningMode = runningMode) => {
+        const index = made++;
+        return PoseLandmarker.createFromOptions(
+          index ? { ...from, wasmLoaderPath: `${from.wasmLoaderPath}?landmarker=${index}` } : from, {
+          baseOptions: { modelAssetBuffer: new Uint8Array(buffer), delegate },
+          canvas: new OffscreenCanvas(1, 1), runningMode: mode, numPoses,
+          minPoseDetectionConfidence: 0.5, minPosePresenceConfidence: 0.5, minTrackingConfidence: 0.5,
+          outputSegmentationMasks: false,
+        });
+      };
       // Strips need the GPU (on a CPU, each costs a whole frame's search) and VIDEO mode's following.
       tiled = null;
       if (data.tiles?.length && delegate === 'GPU' && runningMode === 'VIDEO') {
-        const landmarkers: PoseLandmarker[] = [];
-        // The WASM binary (13 MB) is fetched once for all of them.
-        let wasm = '';
         try {
-          const binary = await fetch(wasmFiles.wasmBinaryPath);
-          if (!binary.ok) throw Error(`WASM download failed (HTTP ${binary.status})`);
-          wasm = URL.createObjectURL(new Blob([await binary.arrayBuffer()], { type: 'application/wasm' }));
-          for (let i = 0; i < data.tiles.length; i++) landmarkers.push(await create(delegate, 1, { ...wasmFiles, wasmBinaryPath: wasm }));
+          const landmarkers = await createAll(data.tiles.length, () => create(delegate, 1));
           tiled = { landmarkers, tiles: data.tiles, hiding: new StripHiding(data.tiles), size: '' };
         } catch (error) {
           console.warn('pose strips could not start, using the whole picture:', errorMessage(error) || error);
-          for (const l of landmarkers) l.close();
-        } finally { if (wasm) URL.revokeObjectURL(wasm); }
+        }
       }
       if (!tiled) {
         try { landmarker = await create(delegate); }
@@ -553,27 +612,33 @@ scope.onmessage = async ({ data }) => {
           // A picture of another size (a phone turned round) starts afresh.
           if (tiled.size !== `${width}x${height}`) { tiled.size = `${width}x${height}`; tiled.hiding = new StripHiding(tiled.tiles); }
           const found: { points: NormalizedLandmark[]; tile: Tile; world: WorldLandmark[] | undefined }[] = [];
-          for (const [i, tile] of tiled.tiles.entries()) {
-            const sx = Math.round(tile.x * width), sw = Math.max(1, Math.round(tile.width * width));
+          const stripDims = tiled.tiles.map(tile => ({ sx: Math.round(tile.x * width), sw: Math.max(1, Math.round(tile.width * width)) }));
+          // Kick off async crops for all non-hidden strips in parallel first, then draw hidden strips synchronously.
+          const stripInputs: (Promise<ImageBitmap> | ImageBitmap)[] = tiled.tiles.map((_, i) =>
+            tiled!.hiding.hide[i].length ? (null as unknown as ImageBitmap) : createImageBitmap(data.bitmap, stripDims[i].sx, 0, stripDims[i].sw, height));
+          for (let i = 0; i < tiled.tiles.length; i++) {
             const hide = tiled.hiding.hide[i];
-            let strip: ImageBitmap;
-            if (hide.length) {
-              hiding ??= new OffscreenCanvas(1, 1).getContext('2d')!;
-              const { canvas } = hiding;
-              if (canvas.width !== sw || canvas.height !== height) { canvas.width = sw; canvas.height = height; }
-              hiding.drawImage(data.bitmap, sx, 0, sw, height, 0, 0, sw, height);
-              hiding.fillStyle = '#808080';
-              for (const b of hide) hiding.fillRect(b.x0 * width - sx, b.y0 * height, (b.x1 - b.x0) * width, (b.y1 - b.y0) * height);
-              strip = canvas.transferToImageBitmap();
-            } else strip = await createImageBitmap(data.bitmap, sx, 0, sw, height);
-            // The strip as cut, so landmarks map back exactly. (World landmarks are metres round
-            // the hips, whatever the picture they were found in.)
-            const cut = { x: sx / width, width: sw / width };
-            try {
-              const result = tiled.landmarkers[i].detectForVideo(strip, data.timestampMs);
-              result.landmarks.forEach((points, k) => found.push({ points: fromTile(points, cut), tile, world: result.worldLandmarks[k] }));
-            } finally { strip.close(); }
+            if (!hide.length) continue;
+            const { sx, sw } = stripDims[i];
+            hiding ??= new OffscreenCanvas(1, 1).getContext('2d')!;
+            const { canvas } = hiding;
+            if (canvas.width !== sw || canvas.height !== height) { canvas.width = sw; canvas.height = height; }
+            hiding.drawImage(data.bitmap, sx, 0, sw, height, 0, 0, sw, height);
+            hiding.fillStyle = '#808080';
+            for (const b of hide) hiding.fillRect(b.x0 * width - sx, b.y0 * height, (b.x1 - b.x0) * width, (b.y1 - b.y0) * height);
+            stripInputs[i] = canvas.transferToImageBitmap();
           }
+          const strips = await allBitmaps(stripInputs);
+          try {
+            for (let i = 0; i < tiled.tiles.length; i++) {
+              const tile = tiled.tiles[i], { sx, sw } = stripDims[i];
+              // The strip as cut, so landmarks map back exactly. (World landmarks are metres round
+              // the hips, whatever the picture they were found in.)
+              const cut = { x: sx / width, width: sw / width };
+              const result = tiled.landmarkers[i].detectForVideo(strips[i], data.timestampMs);
+              result.landmarks.forEach((points, k) => found.push({ points: fromTile(points, cut), tile, world: result.worldLandmarks[k] }));
+            }
+          } finally { for (const s of strips) s.close(); }
           landmarks = mergeTiles(found, width / height);
           worlds = world ? landmarks.map(points => found.find(f => f.points === points)?.world) : [];
           tiled.hiding.next(found, landmarks, width / height, data.players);
@@ -596,10 +661,10 @@ scope.onmessage = async ({ data }) => {
               const more = search.landmarker.detectForVideo(picture, data.timestampMs);
               if (more.landmarks.length) {
                 const parts: { points: NormalizedLandmark[]; tile: Tile; world: WorldLandmark[] | undefined }[] = [
-                  ...landmarks.map((points, k) => ({ points, tile: WHOLE, world: worlds[k] })),
-                  ...more.landmarks.map((points, k) => ({ points, tile: SEARCHED, world: more.worldLandmarks[k] }))];
+                  ...landmarks.map((points, k) => ({ points, tile: WHOLE, world: world ? worlds[k] : undefined })),
+                  ...more.landmarks.map((points, k) => ({ points, tile: SEARCHED, world: world ? more.worldLandmarks[k] : undefined }))];
                 landmarks = mergeTiles(parts, width / height);
-                worlds = landmarks.map(points => parts.find(f => f.points === points)?.world);
+                if (world) worlds = landmarks.map(points => parts.find(f => f.points === points)?.world);
               }
             } finally { picture.close(); }
           }
@@ -635,6 +700,9 @@ scope.onmessage = async ({ data }) => {
       } finally { data.bitmap.close(); }
     } else if (data.type === 'close') {
       landmarker?.close(); search?.landmarker.close(); void zoom?.glancer?.then(g => g?.close()); for (const l of tiled?.landmarkers ?? []) l.close();
+      blank?.close(); blank = null;
+      if (wasmBlobUrl) { URL.revokeObjectURL(wasmBlobUrl); wasmBlobUrl = ''; wasmSourceUrl = ''; }
+      handModelCache = null;
       closeHands(); handModel = null; scope.close();
     }
   } catch (error) {

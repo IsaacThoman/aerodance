@@ -1,7 +1,7 @@
 // .adpose, the chunked binary pose container (docs/pose-binary-format.md): one format for song
 // choreography, Studio takes, tracks and raw captures, and game replay recordings.
 import { DUET, MAX_DANCERS, MAX_PLAYERS, interpolatePoses, interpolatedOrigin, qualityFor } from './choreography.ts';
-import type { FrameSize, LandmarkOrigin, PlayerCount, Pose, PoseQuality, PoseSnapshot, TimedPoses, TimeKey, TrackCalibration } from './choreography.ts';
+import type { FrameSize, Landmark, LandmarkOrigin, PlayerCount, Pose, PoseQuality, PoseSnapshot, TimedPoses, TimeKey, TrackCalibration } from './choreography.ts';
 import type { RecordedPoseModelId } from './modelMetadata.ts';
 import type { ScoreExclusion } from './song.ts';
 
@@ -107,7 +107,7 @@ function checkSlots(kind: PoseFileKind, playerSlots: number) {
   check(Number.isInteger(playerSlots) && playerSlots >= 1 && playerSlots <= MAX_PLAYERS, `player slots must be 1 to ${MAX_PLAYERS}`);
   if (kind === 'track' || kind === 'capture') check(playerSlots <= DUET, `a ${kind} holds at most two slots`);
 }
-const encoder = new TextEncoder();
+const encoder = new TextEncoder(), decoder = new TextDecoder('utf-8', { fatal: true });
 const pad8 = (n: number) => (8 - n % 8) % 8;
 export const confidenceValue = (byte: number) => byte === NULL_CONFIDENCE ? null : byte / 254;
 export const quantizeConfidence = (c: number | null) => c === null ? NULL_CONFIDENCE : Math.round(Math.min(1, Math.max(0, c)) * 254);
@@ -168,7 +168,7 @@ class ByteReader {
   u32() { return this.view.getUint32(this.take(4), true); }
   f32() { return this.view.getFloat32(this.take(4), true); }
   f64() { return this.view.getFloat64(this.take(8), true); }
-  str() { const n = this.u16(), at = this.take(n); return new TextDecoder('utf-8', { fatal: true }).decode(this.bytes.subarray(at, at + n)); }
+  str() { const n = this.u16(), at = this.take(n); return decoder.decode(this.bytes.subarray(at, at + n)); }
   end() { check(this.offset === this.bytes.length, 'chunk has trailing bytes'); }
 }
 
@@ -190,16 +190,19 @@ export function buildFrames(header: PoseHeaderInput, inputs: readonly FrameInput
   const extensionBases = header.extensionBases ?? extensionIds.map(id => inputs[0]?.extensions?.[id] ?? 0);
   checkSlots(header.kind, header.playerSlots);
   const full: PoseFileHeader = { ...header, positionStep, extensionIds, extensionBases };
-  const P = header.playerSlots, n = inputs.length, threshold = thresholdOf(header);
+  const P = header.playerSlots, n = inputs.length, thresholdNorm = thresholdOf(header) / 254;
+  const positions = new Float32Array(n * P * JOINTS * 3), confidence = new Uint8Array(n * P * JOINTS), jointFlags = new Uint8Array(n * P * JOINTS);
+  const extArrays = extensionIds.map(() => new Float64Array(n));
   const frames: PoseFrames = {
     ...full, clock: KIND_CLOCK[header.kind],
     times: new Float64Array(n), present: new Uint8Array(n), reviewed: new Uint8Array(n), frameFlags: new Uint8Array(n),
-    seq: new Uint32Array(n), positions: new Float32Array(n * P * JOINTS * 3), confidence: new Uint8Array(n * P * JOINTS),
-    jointFlags: new Uint8Array(n * P * JOINTS), extensions: new Map(extensionIds.map(id => [id, new Float64Array(n)])),
+    seq: new Uint32Array(n), positions, confidence, jointFlags,
+    extensions: new Map(extensionIds.map((id, e) => [id, extArrays[e]])),
     events: extra.events ?? [],
   };
   let explicit = false;
-  inputs.forEach((input, f) => {
+  for (let f = 0; f < n; f++) {
+    const input = inputs[f];
     frames.times[f] = input.timeMs;
     frames.seq[f] = input.seq ?? 0;
     frames.frameFlags[f] = input.seekTime ? SEEK_TIME : 0;
@@ -212,27 +215,29 @@ export function buildFrames(header: PoseHeaderInput, inputs: readonly FrameInput
       if (!q) throw TypeError('Missing pose quality');
       frames.present[f] |= bit;
       if (q.reviewed) frames.reviewed[f] |= bit;
-      pose.landmarks.forEach((p, j) => {
-        const at = (f * P + slot) * JOINTS + j;
-        frames.positions.set([p.x, p.y, p.z].map(v => quantizePosition(v, positionStep) * positionStep), at * 3);
-        const c = quantizeConfidence(p.confidence);
-        frames.confidence[at] = c;
+      const base = (f * P + slot) * JOINTS;
+      for (let j = 0; j < JOINTS; j++) {
+        const p = pose.landmarks[j], at = base + j, o = at * 3;
+        positions[o] = quantizePosition(p.x, positionStep) * positionStep;
+        positions[o + 1] = quantizePosition(p.y, positionStep) * positionStep;
+        positions[o + 2] = quantizePosition(p.z, positionStep) * positionStep;
+        confidence[at] = quantizeConfidence(p.confidence);
         const flags = ORIGIN_CODES[q.landmarkOrigins[j]] | (q.scoreEligible[j] ? ELIGIBLE : 0);
-        frames.jointFlags![at] = flags;
+        jointFlags[at] = flags;
         // Quality qualityFor would give needs no flags; readers derive it from the byte, accepting
         // that a confidence just under the threshold rounds up to it.
-        const derived = p.confidence === null ? ORIGIN_CODES['missing-confidence'] : p.confidence >= threshold / 254 ? ELIGIBLE : 0;
+        const derived = p.confidence === null ? ORIGIN_CODES['missing-confidence'] : p.confidence >= thresholdNorm ? ELIGIBLE : 0;
         if (flags !== derived) explicit = true;
-      });
+      }
     }
-    extensionIds.forEach((id, e) => {
-      const value = input.extensions?.[id];
+    for (let e = 0; e < extensionIds.length; e++) {
+      const id = extensionIds[e], value = input.extensions?.[id];
       if (value === undefined || !Number.isFinite(value)) throw Error(`Frame is missing extension field ${id}`);
       const q = Math.round((value - extensionBases[e]) * 1000);
       if (Math.abs(q) > 0x7fffffff) throw Error(`Extension field ${id} is out of range`);
-      frames.extensions.get(id)![f] = extensionBases[e] + q / 1000;
-    });
-  });
+      extArrays[e][f] = extensionBases[e] + q / 1000;
+    }
+  }
   if (!explicit) frames.jointFlags = null;
   if (extra.calibrationFrame) frames.calibrationFrame = buildFrames(full, [extra.calibrationFrame]);
   return frames;
@@ -444,43 +449,54 @@ function readFrames(payloads: readonly Uint8Array[], head: HeadFields, threshold
   }
   const times = new Float64Array(n), present = new Uint8Array(n), reviewed = new Uint8Array(n), frameFlags = new Uint8Array(n), seq = new Uint32Array(n);
   const positions = new Float32Array(n * per * 3), confidence = new Uint8Array(n * per), jointFlags = head.hasFlags ? new Uint8Array(n * per) : null;
-  const extensions = new Map(head.extensionIds.map(id => [id, new Float64Array(n)]));
+  const extArrays = head.extensionIds.map(() => new Float64Array(n));
+  const extensions = new Map(head.extensionIds.map((id, e) => [id, extArrays[e]]));
+  const { positionStep, extensionBases } = head;
   const slotMask = (1 << P) - 1;
-  let f = 0;
+  let f = 0, explicit = false;
   for (const p of payloads) {
     const view = new DataView(p.buffer, p.byteOffset, p.byteLength), count = view.getUint32(0, true);
     for (let k = 0; k < count; k++, f++) {
       let at = 8 + k * stride;
-      times[f] = view.getFloat64(at, true);
-      check(Number.isFinite(times[f]) && (f === 0 || times[f] > times[f - 1]), 'frame times must be finite and increasing');
-      present[f] = view.getUint8(at + 8); reviewed[f] = view.getUint8(at + 9); frameFlags[f] = view.getUint8(at + 10);
-      check((present[f] & ~slotMask) === 0 && (reviewed[f] & ~present[f]) === 0 && (frameFlags[f] & ~SEEK_TIME) === 0 && view.getUint8(at + 11) === 0, 'invalid frame masks');
+      const t = view.getFloat64(at, true);
+      times[f] = t;
+      check(Number.isFinite(t) && (f === 0 || t > times[f - 1]), 'frame times must be finite and increasing');
+      const pres = view.getUint8(at + 8), rev = view.getUint8(at + 9), ff = view.getUint8(at + 10);
+      present[f] = pres; reviewed[f] = rev; frameFlags[f] = ff;
+      check((pres & ~slotMask) === 0 && (rev & ~pres) === 0 && (ff & ~SEEK_TIME) === 0 && view.getUint8(at + 11) === 0, 'invalid frame masks');
       seq[f] = view.getUint32(at + 12, true);
       at += 16;
+      const frameBase = f * per;
       for (let slot = 0; slot < P; slot++) {
-        const absent = !(present[f] & (1 << slot));
+        const absent = !(pres & (1 << slot)), posBase = (frameBase + slot * JOINTS) * 3;
         for (let v = 0; v < JOINTS * 3; v++, at += 2) {
           const q = view.getInt16(at, true);
           check(q !== -32768 && (!absent || q === 0), 'invalid position');
-          positions[(f * per + slot * JOINTS) * 3 + v] = q * head.positionStep;
+          positions[posBase + v] = q * positionStep;
         }
       }
-      for (let slot = 0; slot < P; slot++) for (let j = 0; j < JOINTS; j++, at++) {
-        const c = view.getUint8(at);
-        check(c === 0 || present[f] & (1 << slot), 'absent pose has data');
-        confidence[f * per + slot * JOINTS + j] = c;
+      for (let slot = 0; slot < P; slot++) {
+        const isPresent = pres & (1 << slot), slotBase = frameBase + slot * JOINTS;
+        for (let j = 0; j < JOINTS; j++, at++) {
+          const c = view.getUint8(at);
+          check(c === 0 || isPresent, 'absent pose has data');
+          confidence[slotBase + j] = c;
+        }
       }
-      if (jointFlags) for (let slot = 0; slot < P; slot++) for (let j = 0; j < JOINTS; j++, at++) {
-        const flags = view.getUint8(at);
-        check(flags === 0 || (present[f] & (1 << slot) && (flags & 0xf0) === 0 && ORIGIN_NAMES[flags & 7]), 'invalid joint flags');
-        jointFlags[f * per + slot * JOINTS + j] = flags;
+      if (jointFlags) for (let slot = 0; slot < P; slot++) {
+        const isPresent = pres & (1 << slot), slotBase = frameBase + slot * JOINTS;
+        for (let j = 0; j < JOINTS; j++, at++) {
+          const flags = view.getUint8(at);
+          check(flags === 0 || (isPresent && (flags & 0xf0) === 0 && ORIGIN_NAMES[flags & 7]), 'invalid joint flags');
+          jointFlags[slotBase + j] = flags;
+          if (isPresent && flags !== derivedFlags(confidence[slotBase + j], threshold)) explicit = true;
+        }
       }
-      head.extensionIds.forEach((id, e) => { extensions.get(id)![f] = head.extensionBases[e] + view.getInt32(at, true) / 1000; at += 4; });
+      for (let e = 0; e < E; e++, at += 4) extArrays[e][f] = extensionBases[e] + view.getInt32(at, true) / 1000;
     }
   }
   // Flags identical to the derivation are dropped, as a writer would.
-  const flags = jointFlags && jointFlags.some((v, i) => present[Math.floor(i / per)] & (1 << Math.floor(i % per / JOINTS)) && v !== derivedFlags(confidence[i], threshold)) ? jointFlags : null;
-  return { times, present, reviewed, frameFlags, seq, positions, confidence, jointFlags: flags, extensions };
+  return { times, present, reviewed, frameFlags, seq, positions, confidence, jointFlags: explicit ? jointFlags : null, extensions };
 }
 
 export interface DecodeOptions {
@@ -540,7 +556,7 @@ export function decodePoseFile(bytes: Uint8Array, { allowTruncated = false }: De
       check(sourceKind, 'unknown capture source');
       header.capture = { sourceKind, sessionId, audioPlaybackRate: finiteOrNull(rate) };
     } else if (tag === 'prov') {
-      try { header.provenance = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(payload)); }
+      try { header.provenance = JSON.parse(decoder.decode(payload)); }
       catch { fail('provenance is not JSON'); }
     } else check(tag[0] >= 'a' && tag[0] <= 'z', `unsupported critical chunk ${tag}`);
   }
@@ -627,20 +643,33 @@ export function sampleFrames(f: PoseFrames, timeMs: number, maxGap = f.song?.max
   if (lo + 1 >= n || times[lo + 1] - times[lo] > maxGap) return { poses: [], quality: [] };
   const a = lo, b = lo + 1, alpha = (timeMs - times[a]) / (times[b] - times[a]);
   const poses: Pose[] = [], quality: PoseQuality[] = [];
-  for (let slot = 0; slot < f.playerSlots; slot++) {
+  const { playerSlots, present, reviewed, positions, confidence, jointFlags } = f;
+  const threshold = thresholdOf(f);
+  for (let slot = 0; slot < playerSlots; slot++) {
     const bit = 1 << slot;
-    if (!(f.present[a] & bit) || !(f.present[b] & bit)) continue; // Absence is never interpolated across.
-    const pa = (a * f.playerSlots + slot) * JOINTS, pb = (b * f.playerSlots + slot) * JOINTS;
-    poses.push({ playerId: slotPlayer(f, slot), landmarks: Array.from({ length: JOINTS }, (_, j) => {
-      const ia = (pa + j) * 3, ib = (pb + j) * 3, ca = confidenceValue(f.confidence[pa + j]), cb = confidenceValue(f.confidence[pb + j]);
-      return { x: f.positions[ia] + (f.positions[ib] - f.positions[ia]) * alpha,
-        y: f.positions[ia + 1] + (f.positions[ib + 1] - f.positions[ia + 1]) * alpha,
-        z: f.positions[ia + 2] + (f.positions[ib + 2] - f.positions[ia + 2]) * alpha,
-        confidence: ca === null || cb === null ? null : ca + (cb - ca) * alpha };
-    }) });
-    const qa = frameQuality(f, a, slot), qb = frameQuality(f, b, slot);
-    quality.push({ playerId: qa.playerId, landmarkOrigins: qa.landmarkOrigins.map((o, j) => interpolatedOrigin(o, qb.landmarkOrigins[j])),
-      scoreEligible: qa.scoreEligible.map((v, j) => v && qb.scoreEligible[j]), reviewed: qa.reviewed && qb.reviewed });
+    if (!(present[a] & bit) || !(present[b] & bit)) continue; // Absence is never interpolated across.
+    const pa = (a * playerSlots + slot) * JOINTS, pb = (b * playerSlots + slot) * JOINTS;
+    const playerId = slotPlayer(f, slot);
+    const landmarks = new Array<Landmark>(JOINTS);
+    const landmarkOrigins = new Array<LandmarkOrigin>(JOINTS);
+    const scoreEligible = new Array<boolean>(JOINTS);
+    for (let j = 0; j < JOINTS; j++) {
+      const aj = pa + j, bj = pb + j, ia = aj * 3, ib = bj * 3;
+      const caByte = confidence[aj], cbByte = confidence[bj];
+      const ca = confidenceValue(caByte), cb = confidenceValue(cbByte);
+      landmarks[j] = {
+        x: positions[ia] + (positions[ib] - positions[ia]) * alpha,
+        y: positions[ia + 1] + (positions[ib + 1] - positions[ia + 1]) * alpha,
+        z: positions[ia + 2] + (positions[ib + 2] - positions[ia + 2]) * alpha,
+        confidence: ca === null || cb === null ? null : ca + (cb - ca) * alpha,
+      };
+      const fa = jointFlags ? jointFlags[aj] : derivedFlags(caByte, threshold);
+      const fb = jointFlags ? jointFlags[bj] : derivedFlags(cbByte, threshold);
+      landmarkOrigins[j] = interpolatedOrigin(ORIGIN_NAMES[fa & 7] ?? 'measured', ORIGIN_NAMES[fb & 7] ?? 'measured');
+      scoreEligible[j] = !!((fa & fb) & ELIGIBLE);
+    }
+    poses.push({ playerId, landmarks });
+    quality.push({ playerId, landmarkOrigins, scoreEligible, reviewed: !!((reviewed[a] & reviewed[b]) & bit) });
   }
   return { poses, quality };
 }
@@ -669,20 +698,22 @@ const sameSnapshot = (a: PoseSnapshot, b: { poses: Pose[]; quality?: PoseQuality
 export function sparseSamples<K extends TimeKey, S extends TimedPoses<K>>(samples: readonly S[], timeKey: K, maxGap: number): S[] {
   const time = (s: S) => s[timeKey];
   const candidate = (s: S) => (s.quality ?? qualityFor(s.poses)).every(q => q.landmarkOrigins.every(o => o === 'resampled'));
-  const reproduced = (l: number, r: number) => {
+  const reproduced = (l: number, r: number, emptyBetween: boolean) => {
     const a = samples[l], b = samples[r], span = time(b) - time(a);
+    if (span > maxGap) return emptyBetween;
     for (let i = l + 1; i < r; i++) {
-      const snapshot = span > maxGap ? { poses: [], quality: [] } : interpolatePoses(a, b, (time(samples[i]) - time(a)) / span);
-      if (!sameSnapshot(snapshot, samples[i])) return false;
+      if (!sameSnapshot(interpolatePoses(a, b, (time(samples[i]) - time(a)) / span), samples[i])) return false;
     }
     return true;
   };
   if (samples.length <= 2) return [...samples];
   const kept = [samples[0]];
   // Greedy: drop a candidate while every frame since the last kept one stays reproducible.
+  let allEmpty = true;
   for (let l = 0, r = 1; r < samples.length; r++) {
-    if (r + 1 < samples.length && candidate(samples[r]) && reproduced(l, r + 1)) continue;
-    kept.push(samples[r]); l = r;
+    allEmpty &&= samples[r].poses.length === 0;
+    if (r + 1 < samples.length && candidate(samples[r]) && reproduced(l, r + 1, allEmpty)) continue;
+    kept.push(samples[r]); l = r; allEmpty = true;
   }
   return kept;
 }

@@ -54,11 +54,15 @@ export function drawWebcamPreview(g: CanvasRenderingContext2D, video: PreviewPic
     const px = (p: { x: number }) => dx + (mirror ? 1 - p.x : p.x) * dw;
     for (const pose of snapshot?.poses || []) {
       g.strokeStyle = SKELETON[pose.playerId % SKELETON.length]; g.lineWidth = 2;
+      g.beginPath();
+      let any = false;
       for (const [a, b] of CONNECTIONS) {
         const p = pose.landmarks[a], q = pose.landmarks[b];
         if (Math.min(p.confidence ?? 0, q.confidence ?? 0) < 0.5) continue;
-        g.beginPath(); g.moveTo(px(p), dy + p.y * dh); g.lineTo(px(q), dy + q.y * dh); g.stroke();
+        g.moveTo(px(p), dy + p.y * dh); g.lineTo(px(q), dy + q.y * dh);
+        any = true;
       }
+      if (any) g.stroke();
     }
   }
   g.font = 'bold 16px sans-serif'; g.fillStyle = '#fff'; g.textAlign = 'center';
