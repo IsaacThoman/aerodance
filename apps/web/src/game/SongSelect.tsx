@@ -5,7 +5,7 @@ import {
 } from '../ui/draw.ts';
 import type { Point, Rect } from '../ui/draw.ts';
 import useCanvasUI from '../ui/useCanvasUI.ts';
-import useGlassBlur, { buttonPane } from '../ui/useGlassBlur.ts';
+import useGlassBlur, { EMPTY_GLASS_FRAME, buttonPane } from '../ui/useGlassBlur.ts';
 import type { Widget } from '../ui/useCanvasUI.ts';
 import { duckMenuMusic } from '../audio/mixer.ts';
 import { createSongPlayer } from '../audio/songPlayer.ts';
@@ -108,8 +108,15 @@ interface SongSelectState {
   cast: number[];
   /** The casts picked while the game is open, by castKey. */
   casts: Map<string, number[]>;
+  songsCache: { source: ListedSong[] | null; playerCount: PlayerCount; list: ListedSong[]; customCount: number };
   drawn: string;
-  reported: string;
+  reported: Record<string, string>;
+}
+
+function syncDataset(dataset: DOMStringMap, cache: Record<string, string>, key: string, value: string) {
+  if (cache[key] === value) return;
+  cache[key] = value;
+  dataset[key] = value;
 }
 
 const CATALOG_URL = () => new URL(`${import.meta.env.BASE_URL}songs/manifest.json`, window.location.href).href;
@@ -185,10 +192,21 @@ export default function SongSelect({
     loading: null, chosen: null, loadError: '',
     bundle: null, player: null, routine: null, previewState: 'loading', previewError: '',
     cast: [], casts: new Map(),
-    drawn: '', reported: '',
+    songsCache: { source: null, playerCount: 1, list: [], customCount: 0 },
+    drawn: '', reported: {},
   }).current;
 
-  const songs = () => st.catalog.songs.filter((song) => song.supportedPlayerCounts.includes(props.current.playerCount));
+  const filteredSongs = () => {
+    const src = st.catalog.songs, pc = props.current.playerCount;
+    if (st.songsCache.source !== src || st.songsCache.playerCount !== pc) {
+      const list = src.filter((song) => song.supportedPlayerCounts.includes(pc));
+      let customCount = 0;
+      for (let i = 0; i < list.length; i++) if (list[i].custom) customCount++;
+      st.songsCache = { source: src, playerCount: pc, list, customCount };
+    }
+    return st.songsCache;
+  };
+  const songs = () => filteredSongs().list;
   const lastTop = () => Math.max(0, songs().length - ROWS.shown);
   const scrollTo = (top: number) => {
     st.top = Math.min(lastTop(), Math.max(0, Math.round(top)));
@@ -479,6 +497,10 @@ export default function SongSelect({
     },
     update: (dt, s) => {
       const p = props.current;
+      if (!p.visible && st.alpha === 0) {
+        syncDataset(gl.domElement.dataset, st.reported, 'songReady', 'false');
+        return;
+      }
       if (st.next !== st.screen) {
         st.swap = Math.max(0, st.swap - dt * 7);
         if (st.swap === 0) st.screen = st.next;
@@ -488,18 +510,20 @@ export default function SongSelect({
         s.invalidate();
       }
       st.alpha = s.ease(st.alpha, p.visible ? 1 : 0, p.visible ? 3 : 6);
+      const { list, customCount } = filteredSongs();
+      const maxTop = Math.max(0, list.length - ROWS.shown);
       // The list scrolls to the song the keyboard cursor steps onto, and eases to its top row
       // (a drag moves it directly).
       if (s.keyFocus !== st.followed) {
         st.followed = s.keyFocus;
-        const i = songs().findIndex((song) => `song-${song.key}` === s.keyFocus);
+        const i = list.findIndex((song) => `song-${song.key}` === s.keyFocus);
         if (i >= 0) reveal(i);
       }
       if (st.thumbGrab !== null && s.drag?.id !== 'scrollbar') {
         st.thumbGrab = null;
         scrollTo(st.scroll);
       }
-      st.top = Math.min(st.top, lastTop());
+      st.top = Math.min(st.top, maxTop);
       if (!st.listDrag?.moved && st.thumbGrab === null) st.scroll = s.ease(st.scroll, st.top, 14);
       // A chosen song waits on the list until its stage is prepared (or failed).
       if (st.bundle && st.loading && st.next === 'list') {
@@ -509,34 +533,40 @@ export default function SongSelect({
       // Pose packets arrive far more often than the React tree needs to change.
       // Read the current view alongside the rest of the canvas's live state.
       const c = p.source.view;
-      const slots = Array.from({ length: p.playerCount }, (_, i) => slotStatus(c, i).label);
+      let slots = '';
+      for (let i = 0; i < p.playerCount; i++) {
+        if (i > 0) slots += '|';
+        slots += slotStatus(c, i).label;
+      }
       // The control under the pointer lights up on its player's row, and the stage's dancers
       // carry their names round with them.
-      const hovering = st.screen === 'dancers' ? st.cast.map((_, i) => hitAt(castWidget(i), s)).join() : '';
+      let hovering = '';
+      if (st.screen === 'dancers') {
+        for (let i = 0; i < st.cast.length; i++) {
+          if (i > 0) hovering += ',';
+          hovering += hitAt(castWidget(i), s);
+        }
+      }
       if (st.screen === 'dancers' && p.stageState.ready) s.invalidate();
-      const key = [
-        st.screen, st.catalog.status, st.top, st.loading?.id, st.loadError, st.previewState, st.previewError,
-        p.stageState.stage, p.stageState.ready, p.stageState.failed, st.cast.join(), hovering,
-      ].join('~');
+      const castKeyStr = st.cast.join('|');
+      const key = `${st.screen}~${st.catalog.status}~${st.top}~${st.loading?.id ?? ''}~${st.loadError}~${st.previewState}~${st.previewError}~${p.stageState.stage ?? ''}~${p.stageState.ready ?? ''}~${p.stageState.failed ?? ''}~${castKeyStr}~${hovering}`;
       if (key !== st.drawn) { st.drawn = key; s.invalidate(); }
       if (st.catalog.status === 'loading' || st.loading) s.invalidate();
 
-      const report = {
-        songScreen: st.screen,
-        songReady: String(live() && st.swap > 0.95),
-        catalog: st.catalog.status === 'ready' && !songs().length ? 'empty' : st.catalog.status,
-        songCount: String(songs().length),
-        customSongCount: String(songs().filter((song) => song.custom).length),
-        songLoadError: st.loadError,
-        playerSlots: slots.join('|'),
-        previewState: st.screen === 'preview' ? (st.previewError ? 'error' : st.previewState) : '',
-        previewTimeMs: st.routine ? String(Math.round(st.routine.timeMs())) : '',
-        songDancers: st.bundle ? String(dancers()) : '',
-        songCast: st.bundle ? st.cast.join('|') : '',
-        songListTop: String(st.top),
-      };
-      const json = JSON.stringify(report);
-      if (json !== st.reported) { st.reported = json; Object.assign(gl.domElement.dataset, report); }
+      const { dataset } = gl.domElement;
+      const reported = st.reported;
+      syncDataset(dataset, reported, 'songScreen', st.screen);
+      syncDataset(dataset, reported, 'songReady', String(live() && st.swap > 0.95));
+      syncDataset(dataset, reported, 'catalog', st.catalog.status === 'ready' && !list.length ? 'empty' : st.catalog.status);
+      syncDataset(dataset, reported, 'songCount', String(list.length));
+      syncDataset(dataset, reported, 'customSongCount', String(customCount));
+      syncDataset(dataset, reported, 'songLoadError', st.loadError);
+      syncDataset(dataset, reported, 'playerSlots', slots);
+      syncDataset(dataset, reported, 'previewState', st.screen === 'preview' ? (st.previewError ? 'error' : st.previewState) : '');
+      syncDataset(dataset, reported, 'previewTimeMs', st.routine ? String(Math.round(st.routine.timeMs())) : '');
+      syncDataset(dataset, reported, 'songDancers', st.bundle ? String(dancers()) : '');
+      syncDataset(dataset, reported, 'songCast', st.bundle ? castKeyStr : '');
+      syncDataset(dataset, reported, 'songListTop', String(st.top));
     },
     opacity: () => st.alpha,
     draw: (g, s) => {
@@ -679,14 +709,26 @@ export default function SongSelect({
   };
   // Frosted glass inside the buttons drawn above (ui/useGlassBlur.ts), fading and sliding with them.
   useGlassBlur(() => {
+    const alpha = st.alpha * st.swap;
+    if (alpha < 0.005) return EMPTY_GLASS_FRAME;
     const pane = (wdg: SongWidget) => buttonPane(ui, wdg.id, wdg.rect ?? DANCE);
-    const layout = castLayout();
-    const castPanes = () => [...st.cast.map((_, i) => pane(castWidget(i))), pane(button('auto', layout.auto)), pane(button('dance', layout.dance))];
-    const panes = st.screen === 'dancers' ? (st.bundle ? castPanes() : [])
-      : st.screen === 'preview' ? (st.bundle ? [...(dancers() > 1 ? [pane(button('dancers', DANCERS))] : []), pane(button('dance', DANCE))] : [])
-        : st.catalog.status === 'error' ? [buttonPane(ui, 'retry', RETRY)]
-          : st.catalog.status === 'ready' ? songPanes() : [];
-    return { panes, alpha: st.alpha * st.swap, offsetX: (1 - st.swap) * -24 };
+    let panes;
+    if (st.screen === 'dancers') {
+      if (!st.bundle) return EMPTY_GLASS_FRAME;
+      const layout = castLayout();
+      panes = [...st.cast.map((_, i) => pane(castWidget(i))), pane(button('auto', layout.auto)), pane(button('dance', layout.dance))];
+    } else if (st.screen === 'preview') {
+      if (!st.bundle) return EMPTY_GLASS_FRAME;
+      panes = [...(dancers() > 1 ? [pane(button('dancers', DANCERS))] : []), pane(button('dance', DANCE))];
+    } else if (st.catalog.status === 'error') {
+      panes = [buttonPane(ui, 'retry', RETRY)];
+    } else if (st.catalog.status === 'ready') {
+      panes = songPanes();
+    } else {
+      return EMPTY_GLASS_FRAME;
+    }
+    if (!panes.length) return EMPTY_GLASS_FRAME;
+    return { panes, alpha, offsetX: (1 - st.swap) * -24 };
   });
 
   // Opening Song Select loads the catalog; leaving it stops everything.

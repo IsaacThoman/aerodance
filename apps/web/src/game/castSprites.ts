@@ -71,26 +71,50 @@ const PAD = 4;
 
 type RGB = readonly [number, number, number];
 const rgb = (hex: string): RGB => [parseInt(hex.slice(1, 3), 16), parseInt(hex.slice(3, 5), 16), parseInt(hex.slice(5, 7), 16)];
-const mix = (a: RGB, b: RGB, t: number): RGB => [0, 1, 2].map((i) => Math.round(a[i] + (b[i] - a[i]) * t)) as unknown as RGB;
 const WHITE: RGB = [255, 255, 255];
+const WHITE_INK: readonly [RGB, RGB, RGB] = [WHITE, WHITE, WHITE];
+const PLAYER_INKS: readonly (readonly [RGB, RGB, RGB])[] = PLAYERS.map((look) => [rgb(look.light), rgb(look.color), rgb(look.dark)] as const);
+const seamCache = new WeakMap<Cutout, Uint8Array>();
+
+function cachedSeams(cut: Cutout): Uint8Array {
+  let cached = seamCache.get(cut);
+  if (!cached) {
+    cached = seams(cut, SEAM);
+    seamCache.set(cut, cached);
+  }
+  return cached;
+}
 
 /** A player's colours down their dancer, top to bottom: light, colour and dark (or white for nobody, -1). */
 export function spriteInk(lead: number): readonly [RGB, RGB, RGB] {
-  if (lead < 0) return [WHITE, WHITE, WHITE];
-  const look = PLAYERS[lead];
-  return [rgb(look.light), rgb(look.color), rgb(look.dark)];
+  if (lead < 0) return WHITE_INK;
+  return PLAYER_INKS[lead];
 }
 
 /** A dancer's sprite (RGBA, PAD pixels clear all round) for the player leading it, or for nobody (-1). */
 export function paintSprite(cut: Cutout, lead: number) {
-  const width = cut.w + 2 * PAD, height = cut.h + 2 * PAD, data = new Uint8ClampedArray(width * height * 4);
-  const [light, color, dark] = spriteInk(lead), seam = seams(cut, SEAM);
-  for (let y = 0; y < cut.h; y++) for (let x = 0; x < cut.w; x++) {
-    const i = y * cut.w + x, p = cut.part[i];
-    if (p === CUTOUT.none || seam[i]) continue;
+  const { w, h, part } = cut;
+  const width = w + 2 * PAD, height = h + 2 * PAD, data = new Uint8ClampedArray(width * height * 4);
+  const [light, color, dark] = spriteInk(lead), seam = cachedSeams(cut);
+  for (let y = 0; y < h; y++) {
     // Light to dark down the dancer, as the vector cutouts are.
-    const t = y / cut.h, [r, g, b] = t < 0.5 ? mix(light, color, t * 2) : mix(color, dark, t * 2 - 1);
-    data.set([r, g, b, 255], ((y + PAD) * width + x + PAD) * 4);
+    const t = y / h;
+    const a = t < 0.5 ? light : color;
+    const b = t < 0.5 ? color : dark;
+    const k = t < 0.5 ? t * 2 : t * 2 - 1;
+    const r = Math.round(a[0] + (b[0] - a[0]) * k);
+    const g = Math.round(a[1] + (b[1] - a[1]) * k);
+    const bl = Math.round(a[2] + (b[2] - a[2]) * k);
+    const srcRow = y * w;
+    let dst = ((y + PAD) * width + PAD) * 4;
+    for (let x = 0; x < w; x++, dst += 4) {
+      const i = srcRow + x;
+      if (part[i] === CUTOUT.none || seam[i]) continue;
+      data[dst] = r;
+      data[dst + 1] = g;
+      data[dst + 2] = bl;
+      data[dst + 3] = 255;
+    }
   }
   return { width, height, data };
 }

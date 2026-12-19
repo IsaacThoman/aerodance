@@ -1,7 +1,8 @@
-import { Component, useEffect, useRef } from 'react';
+import { Component, useEffect, useMemo, useRef } from 'react';
 import type { ReactNode } from 'react';
-import { addAfterEffect, addEffect, useThree } from '@react-three/fiber';
-import useCanvasUI from '../ui/useCanvasUI.ts';
+import { addAfterEffect, addEffect, useFrame, useThree } from '@react-three/fiber';
+import * as THREE from 'three';
+import { diagnostic } from '../diagnostics.ts';
 import { PIXEL_CAP, drawPixelText, loadPixelFont, pixelTextWidth } from '../ui/pixelFont.ts';
 import { RENDER_SIZE, displayModeFor } from '../display.ts';
 import { getMixer } from '../audio/mixer.ts';
@@ -16,9 +17,10 @@ import { SampleWindow, count, fixed, gpuName, mean, rate, summariseFrames } from
  * the frame rate, frame times and pose tracking; Full adds CPU and GPU time, what the renderer
  * draws, the resolution and GPU, a frame-time graph, tracking details, the audio clock and memory.
  *
- * It is an overlay (ui/useCanvasUI.ts) laid out in render-buffer pixels (640x480), drawn last,
- * in Tiny5 with one font pixel to one canvas pixel (ui/pixelFont.ts), everything on whole
- * pixels. (In 16:9 the buffer is stretched like the rest of the picture, so the text is too.)
+ * It draws into a cropped 2D canvas sized tightly to the HUD box in render-buffer pixels
+ * (within 640x480), uploaded and composited on a top-left quad last (priority 4), in Tiny5
+ * with one font pixel to one canvas pixel (ui/pixelFont.ts), everything on whole pixels.
+ * (In 16:9 the buffer is stretched like the rest of the picture, so the text is too.)
  *
  * Frames are timed around everything the canvas does in a frame (R3F's addEffect and
  * addAfterEffect): the interval between frames, the main thread's time in them (CPU) and, where
@@ -153,8 +155,18 @@ class OverlayBoundary extends Component<{ children: ReactNode }, { failed: boole
   render() { return this.state.failed ? null : this.props.children; }
 }
 
+// Bucket cropped canvas dimensions in 32px steps so small digit-width jitter doesn't reallocate
+// the WebGL texture while switching Basic <-> Full still shrinks it back down.
+const BUCKET = 32;
+function croppedExtent(needed: number, limit: number, previous: number) {
+  const clamped = Math.min(limit, Math.max(1, needed));
+  if (previous >= clamped && previous <= limit && previous - clamped < BUCKET * 2) return previous;
+  return Math.min(limit, Math.ceil(clamped / BUCKET) * BUCKET);
+}
+
 function Overlay({ mode, source, game, screen }: StatsOverlayProps) {
   const gl = useThree((state) => state.gl);
+  const requestFrame = useThree((state) => state.invalidate);
   const meters = useRef<Meters>(null);
   meters.current ??= newMeters();
   const m = meters.current;
@@ -162,6 +174,35 @@ function Overlay({ mode, source, game, screen }: StatsOverlayProps) {
   props.current = { mode, source, game, screen };
   const shown = useRef<{ lines: Line[]; graph: number[] | null; at: number }>({ lines: [], graph: null, at: -Infinity });
   const gpu = useRef('');
+  const dirty = useRef(true);
+  const hasPainted = useRef(false);
+
+  const overlay = useMemo(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 0;
+    canvas.height = 0;
+    const g = canvas.getContext('2d');
+    if (!g) throw Error('2D canvas unavailable');
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.minFilter = THREE.NearestFilter;
+    texture.magFilter = THREE.NearestFilter;
+    texture.generateMipmaps = false;
+    const material = new THREE.MeshBasicMaterial({
+      map: texture, transparent: true, depthTest: false, depthWrite: false, toneMapped: false,
+    });
+    const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material);
+    quad.frustumCulled = false;
+    const scene = new THREE.Scene();
+    scene.add(quad);
+    return { canvas, g, texture, material, quad, scene, camera: new THREE.OrthographicCamera(-1, 1, 1, -1, -1, 1) };
+  }, []);
+
+  useEffect(() => () => {
+    overlay.texture.dispose();
+    overlay.material.dispose();
+    overlay.quad.geometry.dispose();
+  }, [overlay]);
 
   // Time every frame of the canvas, from before its first useFrame to after its last render.
   useEffect(() => {
@@ -173,6 +214,7 @@ function Overlay({ mode, source, game, screen }: StatsOverlayProps) {
     const debug = context.getExtension('WEBGL_debug_renderer_info');
     gpu.current = gpuName(String(context.getParameter(debug ? debug.UNMASKED_RENDERER_WEBGL : context.RENDERER) ?? ''));
     m.lastFrame = 0;
+    shown.current.at = -Infinity;
     const offBefore = addEffect((timestamp) => {
       const interval = timestamp - m.lastFrame;
       // A hidden page stops the frames: the gap after it isn't a frame.
@@ -226,10 +268,16 @@ function Overlay({ mode, source, game, screen }: StatsOverlayProps) {
     for (const key of Object.keys(gl.domElement.dataset)) if (key.startsWith('stats')) delete gl.domElement.dataset[key];
   }, [gl]);
 
-  const measure = (now: number) => {
+  const measure = (now: number, viewSize: { width: number; height: number }) => {
     const { mode: full, source: src, game: session, screen: where } = props.current;
-    for (const w of [m.frames, m.cpu, m.gpu, m.poseArrivals, poseAges, m.longTasks]) w.prune(now);
-    const frame = summariseFrames(m.frames.values);
+    m.frames.prune(now);
+    m.cpu.prune(now);
+    m.gpu.prune(now);
+    m.poseArrivals.prune(now);
+    poseAges.prune(now);
+    m.longTasks.prune(now);
+    const frameValues = m.frames.values;
+    const frame = summariseFrames(frameValues);
     const cpuMs = mean(m.cpu.values);
     const gpuMs = mean(m.gpu.values);
     const view = src.view;
@@ -252,7 +300,8 @@ function Overlay({ mode, source, game, screen }: StatsOverlayProps) {
         : [label('POSE'), unit('OFF')],
     ];
     if (full === 'full') {
-      const el = gl.domElement;
+      const cssW = viewSize.width || gl.domElement.clientWidth;
+      const cssH = viewSize.height || gl.domElement.clientHeight;
       const dpr = devicePixelRatio || 1;
       const { info } = gl;
       lines.push(
@@ -261,8 +310,8 @@ function Overlay({ mode, source, game, screen }: StatsOverlayProps) {
         [label('DRAWS'), value(count(m.draws), 12), gap, label('TRIS'), value(count(m.triangles), 18)],
         [label('GEO'), value(count(info.memory.geometries), 12), gap, label('TEX'), value(count(info.memory.textures), 12), gap,
           label('SHADERS'), value(count(info.programs?.length ?? NaN), 8)],
-        [value(`${RENDER_SIZE.w}X${RENDER_SIZE.h}`), unit(' > '), value(`${Math.round(el.clientWidth * dpr)}X${Math.round(el.clientHeight * dpr)}`), gap,
-          value(displayModeFor(el.clientWidth, el.clientHeight) === 'widescreen' ? '16:9' : '4:3', 0, DIM)],
+        [value(`${RENDER_SIZE.w}X${RENDER_SIZE.h}`), unit(' > '), value(`${Math.round(cssW * dpr)}X${Math.round(cssH * dpr)}`), gap,
+          value(displayModeFor(cssW, cssH) === 'widescreen' ? '16:9' : '4:3', 0, DIM)],
         [value(gpu.current.toUpperCase(), 0, DIM)],
       );
       const trackingLine: Line = [label(view.sourceKind.toUpperCase()), value(view.model.toUpperCase(), 0, VALUE)];
@@ -291,56 +340,92 @@ function Overlay({ mode, source, game, screen }: StatsOverlayProps) {
       ]);
       lines.push([value(where.toUpperCase(), 0, DIM)]);
     }
-    shown.current = { lines, graph: full === 'full' ? m.frames.values.slice(-GRAPH.frames) : null, at: now };
+    shown.current = { lines, graph: full === 'full' ? frameValues.slice(-GRAPH.frames) : null, at: now };
   };
 
-  const ui = useCanvasUI({
-    priority: 4,
-    // One design unit is one render-buffer pixel.
-    design: () => RENDER_SIZE,
-    update: () => {
-      const now = performance.now();
-      if (now - shown.current.at < UPDATE_S * 1000) return;
-      measure(now);
-      ui.invalidate();
-    },
-    draw: (g) => {
-      if (!fontReady.current) return;
-      const { lines, graph } = shown.current;
-      const segWidth = (seg: Seg) => Math.max(seg.w ?? 0, pixelTextWidth(seg.text));
-      const widths = lines.map((line) => line.reduce((w, seg) => w + segWidth(seg), 0));
-      // 8n + 2 tall for n lines: capitals start PAD below the top, descenders end PAD above the bottom.
-      const textH = lines.length * LINE + 2;
-      const graphH = graph ? GRAPH.h + PAD : 0;
-      const w = Math.max(...widths, graph ? GRAPH.frames : 0) + PAD * 2;
-      // The graph goes under the frame times.
-      const splitAt = 2;
-      g.fillStyle = BG;
-      g.fillRect(MARGIN, MARGIN, w, textH + graphH);
+  const paint = () => {
+    const { lines, graph } = shown.current;
+    const segWidth = (seg: Seg) => Math.max(seg.w ?? 0, pixelTextWidth(seg.text));
+    let maxLineW = graph ? GRAPH.frames : 0;
+    for (let i = 0; i < lines.length; i++) {
+      let lw = 0;
+      for (const seg of lines[i]) lw += segWidth(seg);
+      if (lw > maxLineW) maxLineW = lw;
+    }
+    // 8n + 2 tall for n lines: capitals start PAD below the top, descenders end PAD above the bottom.
+    const textH = lines.length * LINE + 2;
+    const graphH = graph ? GRAPH.h + PAD : 0;
+    const boxW = maxLineW + PAD * 2;
+    const boxH = textH + graphH;
+    const capW = croppedExtent(boxW, RENDER_SIZE.w - MARGIN, overlay.canvas.width);
+    const capH = croppedExtent(boxH, RENDER_SIZE.h - MARGIN, overlay.canvas.height);
+    if (overlay.canvas.width !== capW || overlay.canvas.height !== capH) {
+      overlay.canvas.width = capW;
+      overlay.canvas.height = capH;
+      overlay.texture.dispose();
+      overlay.quad.scale.set(capW / RENDER_SIZE.w, capH / RENDER_SIZE.h, 1);
+      overlay.quad.position.set(
+        ((MARGIN + capW / 2) / RENDER_SIZE.w) * 2 - 1,
+        1 - ((MARGIN + capH / 2) / RENDER_SIZE.h) * 2,
+        0,
+      );
+      overlay.quad.updateMatrixWorld();
+    }
+    const { g } = overlay;
+    g.clearRect(0, 0, capW, capH);
+    // The graph goes under the frame times.
+    const splitAt = 2;
+    g.fillStyle = BG;
+    g.fillRect(0, 0, boxW, boxH);
 
-      let y = MARGIN + PAD + PIXEL_CAP;
-      lines.forEach((line, i) => {
-        if (i === splitAt && graph) {
-          drawGraph(g, graph, MARGIN + PAD, y - PIXEL_CAP);
-          y += graphH;
-        }
-        let x = MARGIN + PAD;
-        for (const seg of line) {
-          const sw = segWidth(seg);
-          drawPixelText(g, seg.text, x + (seg.w ? sw - pixelTextWidth(seg.text) : 0), y, seg.color ?? VALUE);
-          x += sw;
-        }
-        y += LINE;
-      });
-    },
-  });
+    let y = PAD + PIXEL_CAP;
+    for (let i = 0; i < lines.length; i++) {
+      if (i === splitAt && graph) {
+        drawGraph(g, graph, PAD, y - PIXEL_CAP);
+        y += graphH;
+      }
+      let x = PAD;
+      for (const seg of lines[i]) {
+        const tw = pixelTextWidth(seg.text);
+        const sw = seg.w ? Math.max(seg.w, tw) : tw;
+        drawPixelText(g, seg.text, x + (seg.w ? sw - tw : 0), y, seg.color ?? VALUE);
+        x += sw;
+      }
+      y += LINE;
+    }
+    overlay.texture.needsUpdate = true;
+    hasPainted.current = true;
+  };
+
+  useFrame((state) => {
+    const now = performance.now();
+    if (now - shown.current.at >= UPDATE_S * 1000) {
+      measure(now, state.size);
+      dirty.current = true;
+    }
+    if (dirty.current && fontReady.current && shown.current.lines.length > 0) {
+      dirty.current = false;
+      paint();
+    }
+    if (!hasPainted.current || diagnostic('noui')) return;
+    const ac = gl.autoClear;
+    gl.autoClear = false;
+    gl.render(overlay.scene, overlay.camera);
+    gl.autoClear = ac;
+  }, 4);
 
   // Fonts load lazily: draw once Tiny5 is in.
   useEffect(() => {
     let cancelled = false;
-    loadPixelFont().then((ok) => { if (ok && !cancelled) { fontReady.current = true; ui.invalidate(); } }).catch(() => {});
+    loadPixelFont().then((ok) => {
+      if (ok && !cancelled) {
+        fontReady.current = true;
+        dirty.current = true;
+        requestFrame();
+      }
+    }).catch(() => {});
     return () => { cancelled = true; };
-  }, [ui]);
+  }, [requestFrame]);
 
   return null;
 }

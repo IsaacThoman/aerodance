@@ -25,7 +25,8 @@ const THRESHOLD = 170;
 // Wider than any Tiny5 glyph.
 const MAX_ADVANCE = 16;
 
-interface Glyph { advance: number; rows: number; bits: Uint8Array; }
+/** Precomputed horizontal pixel runs [x, y, width] (1px tall) for a glyph. */
+interface Glyph { advance: number; spans: Uint8Array; }
 const glyphs = new Map<string, Glyph>();
 let sampler: CanvasRenderingContext2D | null = null;
 
@@ -52,11 +53,19 @@ function glyph(ch: string): Glyph {
   g.fillText(ch, 0, PIXEL_ASCENT);
   const advance = Math.min(MAX_ADVANCE, Math.round(g.measureText(ch).width));
   const data = g.getImageData(0, 0, MAX_ADVANCE, rows).data;
-  const bits = new Uint8Array(advance * rows);
+  const runs: number[] = [];
   for (let y = 0; y < rows; y++) {
-    for (let x = 0; x < advance; x++) bits[y * advance + x] = data[(y * MAX_ADVANCE + x) * 4 + 3] > THRESHOLD ? 1 : 0;
+    const rowBase = y * MAX_ADVANCE;
+    let x = 0;
+    while (x < advance) {
+      while (x < advance && data[(rowBase + x) * 4 + 3] <= THRESHOLD) x++;
+      if (x >= advance) break;
+      const start = x;
+      while (x < advance && data[(rowBase + x) * 4 + 3] > THRESHOLD) x++;
+      runs.push(start, y, x - start);
+    }
   }
-  const made = { advance, rows, bits };
+  const made: Glyph = { advance, spans: new Uint8Array(runs) };
   glyphs.set(ch, made);
   return made;
 }
@@ -74,9 +83,9 @@ export function drawPixelText(g: CanvasRenderingContext2D, text: string, x: numb
   const top = Math.round(y) - PIXEL_ASCENT;
   g.beginPath();
   for (const ch of text) {
-    const { advance, rows, bits } = glyph(ch);
-    for (let gy = 0; gy < rows; gy++) {
-      for (let gx = 0; gx < advance; gx++) if (bits[gy * advance + gx]) g.rect(left + gx, top + gy, 1, 1);
+    const { advance, spans } = glyph(ch);
+    for (let i = 0; i < spans.length; i += 3) {
+      g.rect(left + spans[i], top + spans[i + 1], spans[i + 2], 1);
     }
     left += advance;
   }

@@ -5,7 +5,7 @@ import {
 } from '../ui/draw.ts';
 import type { Face, IconName, Rect } from '../ui/draw.ts';
 import useCanvasUI from '../ui/useCanvasUI.ts';
-import useGlassBlur, { buttonPane, panelPane } from '../ui/useGlassBlur.ts';
+import useGlassBlur, { EMPTY_GLASS_FRAME, buttonPane, panelPane } from '../ui/useGlassBlur.ts';
 import { PLAYERS, REVEAL, backOut, clamp01, ranking, resultsTag, timeline } from './results.ts';
 import type { ResultsShow } from './results.ts';
 import { RESULTS_BOARD, resultsBoard, resultsRetry, resultsSongs } from './layout.ts';
@@ -26,6 +26,8 @@ const GOLD: Face = ['#fff6cc', '#ffd34d', '#f0a500'];
 // NEW BEST! in the S grade's soft champagne, not the brighter gold.
 const CHAMPAGNE: Face = ['#fffaf0', '#f3e2a6', '#c9a85a'];
 const BOARD_CORNER = 34;
+// All count/reveal/NEW BEST! fade animations finish by REVEAL + 0.7s.
+const ANIM_END = REVEAL + 0.75;
 // The grades are the board's only colour, pale enough to sit on its blue glass.
 const GRADE_INK: Record<Grade, string> = { S: '#f3e2a6', A: '#6ef0a0', B: '#7fd4ff', C: '#d6b0ff', F: '#ff9ab8' };
 const fmt = (n: number) => Math.round(n).toLocaleString('en-US');
@@ -131,7 +133,15 @@ export default function ResultsScreen({ visible = false, show, song, onRetry, on
   const gl = useThree((state) => state.gl);
   const props = useRef({ visible, show, song, onRetry, onQuit });
   props.current = { visible, show, song, onRetry, onQuit };
-  const st = useRef({ alpha: 0 }).current;
+  const st = useRef<{
+    alpha: number;
+    reported: string;
+    settled: boolean;
+    song: Song | undefined;
+    tagVisible: boolean;
+    tagX: number;
+    tagY: number;
+  }>({ alpha: 0, reported: '', settled: false, song: undefined, tagVisible: false, tagX: NaN, tagY: NaN }).current;
   const live = () => props.current.visible && !!props.current.show.current;
   // The board, and the buttons under it, grow with the player count.
   const players = () => props.current.show.current?.results.length ?? 2;
@@ -159,18 +169,54 @@ export default function ResultsScreen({ visible = false, show, song, onRetry, on
     },
     update: (_, s) => {
       const p = props.current;
+      if (!p.visible && st.alpha === 0) {
+        if (st.reported) {
+          const { dataset } = gl.domElement;
+          delete dataset.resultsScreen;
+          delete dataset.resultsWinner;
+          st.reported = '';
+          st.settled = false;
+        }
+        return;
+      }
       // Gameplay already showed an opaque overlay: results and their controls must be
       // ready together, including a Play again click on the very first results frame.
       st.alpha = p.visible ? 1 : s.ease(st.alpha, 0, 8);
-      // The winner's name follows them on the stage (a live dancer moves), so keep drawing.
-      if (p.visible) s.invalidate();
-      if (p.visible && p.show.current) {
-        Object.assign(gl.domElement.dataset, {
-          resultsScreen: 'stage',
-          resultsWinner: String(p.show.current.winner),
-        });
-      } else {
-        for (const key of ['resultsScreen', 'resultsWinner']) delete gl.domElement.dataset[key];
+      const shown = p.show.current;
+      if (p.visible && shown) {
+        const rep = `${shown.key}|${shown.winner}`;
+        if (rep !== st.reported) {
+          st.reported = rep;
+          st.settled = false;
+          const { dataset } = gl.domElement;
+          dataset.resultsScreen = 'stage';
+          dataset.resultsWinner = String(shown.winner);
+          s.invalidate();
+        }
+        if (p.song !== st.song) {
+          st.song = p.song;
+          s.invalidate();
+        }
+        const t = performance.now() / 1000 - shown.start;
+        const animating = t < ANIM_END;
+        if (animating || !st.settled) {
+          s.invalidate();
+          if (!animating) st.settled = true;
+        }
+        const tagChanged = resultsTag.visible !== st.tagVisible
+          || (resultsTag.visible && (Math.abs(resultsTag.x - st.tagX) > 1e-4 || Math.abs(resultsTag.y - st.tagY) > 1e-4));
+        if (tagChanged) {
+          st.tagVisible = resultsTag.visible;
+          st.tagX = resultsTag.x;
+          st.tagY = resultsTag.y;
+          s.invalidate();
+        }
+      } else if (st.reported) {
+        const { dataset } = gl.domElement;
+        delete dataset.resultsScreen;
+        delete dataset.resultsWinner;
+        st.reported = '';
+        st.settled = false;
       }
     },
     opacity: () => st.alpha,
@@ -186,11 +232,12 @@ export default function ResultsScreen({ visible = false, show, song, onRetry, on
     },
   });
   // Frosted glass inside the board and its two buttons (ui/useGlassBlur.ts), just before the overlay draws.
-  useGlassBlur(() => ({
-    panes: props.current.show.current && props.current.song
-      ? [panelPane(resultsBoard(players()), BOARD_CORNER), buttonPane(ui, 'retry', retry()), buttonPane(ui, 'quit', songs())]
-      : [],
-    alpha: st.alpha,
-  }), { priority: 2.4 });
+  useGlassBlur(() => {
+    if (st.alpha < 0.005 || !props.current.show.current || !props.current.song) return EMPTY_GLASS_FRAME;
+    return {
+      panes: [panelPane(resultsBoard(players()), BOARD_CORNER), buttonPane(ui, 'retry', retry()), buttonPane(ui, 'quit', songs())],
+      alpha: st.alpha,
+    };
+  }, { priority: 2.4 });
   return null;
 }

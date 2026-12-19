@@ -3,7 +3,7 @@ import { useThree } from '@react-three/fiber';
 import { FONT, drawDarkGlassPanel, drawGlassButton, drawHeadline as headline, drawShadowText, ellipsize, glassCorner } from '../ui/draw.ts';
 import type { Face, IconName, Rect } from '../ui/draw.ts';
 import useCanvasUI from '../ui/useCanvasUI.ts';
-import useGlassBlur, { buttonPane, panelPane } from '../ui/useGlassBlur.ts';
+import useGlassBlur, { EMPTY_GLASS_FRAME, buttonPane, panelPane } from '../ui/useGlassBlur.ts';
 import { displayDesign } from '../display.ts';
 import { PLAYERS, backOut, clamp01, easeOut } from '../game/results.ts';
 import { topScore } from './bestScores.ts';
@@ -47,6 +47,15 @@ const GOLD: Face = ['#fff6cc', '#ffd34d', '#f0a500'];
 const CHAMPAGNE: Face = ['#fffaf0', '#f3e2a6', '#c9a85a'];
 // Scores count up over this long, then the winner is announced.
 const COUNT_S = [0.4, 1.5] as const;
+// All count/pop/NEW BEST! fade animations finish by COUNT_S[1] + 0.4s.
+const ANIM_END = COUNT_S[1] + 0.45;
+const RESULTS_DATA_KEYS = ['minigameResults', 'minigameWinner', 'minigameNewBest'] as const;
+
+function syncDataset(dataset: DOMStringMap, cache: Record<string, string>, key: string, value: string) {
+  if (cache[key] === value) return;
+  cache[key] = value;
+  dataset[key] = value;
+}
 
 /** Players in finishing order, best first (ties in player order). */
 export function finishingOrder(scores: readonly number[], better: 'higher' | 'lower' = 'higher') {
@@ -69,7 +78,13 @@ export default function MinigameResults({ visible = false, show, onRetry, onQuit
   const layout = minigameLayout(displayDesign(size.width, size.height).w);
   const props = useRef({ visible, show, onRetry, onQuit, layout });
   props.current = { visible, show, onRetry, onQuit, layout };
-  const st = useRef({ alpha: 0 }).current;
+  const st = useRef<{
+    alpha: number;
+    settled: boolean;
+    hasDataset: boolean;
+    shown: MinigameResultsShow | null;
+    reported: Record<string, string>;
+  }>({ alpha: 0, settled: false, hasDataset: false, shown: null, reported: {} }).current;
   const live = () => props.current.visible && !!props.current.show.current;
   const players = () => { const shown = props.current.show.current; return shown ? resultSeats(shown.game, shown.scores, shown.outcome).length : 1; };
 
@@ -92,14 +107,45 @@ export default function MinigameResults({ visible = false, show, onRetry, onQuit
       e.preventDefault();
     },
     update: (_, s) => {
-      const p = props.current, shown = p.show.current;
+      const p = props.current;
+      if (!p.visible && st.alpha === 0) {
+        if (st.hasDataset) {
+          const { dataset } = gl.domElement;
+          for (const key of RESULTS_DATA_KEYS) delete dataset[key];
+          st.hasDataset = false;
+          st.reported = {};
+          st.shown = null;
+          st.settled = false;
+        }
+        return;
+      }
+      const shown = p.show.current;
       st.alpha = p.visible ? s.ease(st.alpha, 1, 6) : s.ease(st.alpha, 0, 8);
-      if (p.visible) s.invalidate();
       const { dataset } = gl.domElement;
       if (p.visible && shown) {
-        const winner = minigameWinner(resultSeats(shown.game, shown.scores, shown.outcome), shown.game.score?.better);
-        Object.assign(dataset, { minigameResults: 'shown', minigameWinner: winner === null ? '' : String(winner), minigameNewBest: String(shown.best.isNewBest) });
-      } else for (const key of ['minigameResults', 'minigameWinner', 'minigameNewBest']) delete dataset[key];
+        if (shown !== st.shown || !st.hasDataset) {
+          st.shown = shown;
+          st.settled = false;
+          const winner = minigameWinner(resultSeats(shown.game, shown.scores, shown.outcome), shown.game.score?.better);
+          syncDataset(dataset, st.reported, 'minigameResults', 'shown');
+          syncDataset(dataset, st.reported, 'minigameWinner', winner === null ? '' : String(winner));
+          syncDataset(dataset, st.reported, 'minigameNewBest', String(shown.best.isNewBest));
+          st.hasDataset = true;
+          s.invalidate();
+        }
+        const t = performance.now() / 1000 - shown.start;
+        const animating = t < ANIM_END;
+        if (animating || !st.settled) {
+          s.invalidate();
+          if (!animating) st.settled = true;
+        }
+      } else if (st.hasDataset) {
+        for (const key of RESULTS_DATA_KEYS) delete dataset[key];
+        st.hasDataset = false;
+        st.reported = {};
+        st.shown = null;
+        st.settled = false;
+      }
     },
     opacity: () => st.alpha,
     draw: (g, s) => {
@@ -113,9 +159,11 @@ export default function MinigameResults({ visible = false, show, onRetry, onQuit
   });
 
   useGlassBlur(() => {
-    const { layout: l, show: shown } = props.current;
+    if (st.alpha < 0.005 || !props.current.show.current) return EMPTY_GLASS_FRAME;
+    const { layout: l } = props.current;
+    const n = players();
     return {
-      panes: shown.current ? [panelPane(l.mgResultsBoard(players()), 34), buttonPane(ui, 'retry', l.mgResultsRetry(players())), buttonPane(ui, 'quit', l.mgResultsQuit(players()))] : [],
+      panes: [panelPane(l.mgResultsBoard(n), 34), buttonPane(ui, 'retry', l.mgResultsRetry(n)), buttonPane(ui, 'quit', l.mgResultsQuit(n))],
       alpha: st.alpha,
     };
   }, { priority: 2.4 });

@@ -28,17 +28,26 @@ function savedBest(best: unknown): BestScore | null {
   return oneOf(GRADE_NAMES, grade) ? { ...best, score: best.score, accuracy: best.accuracy, at: best.at, grade } : null;
 }
 
+interface BestScoreCache { raw: string | null; all: Record<string, BestScore>; }
+const storageCache = new WeakMap<BestScoreStorage, BestScoreCache>();
+
 function read(storage: BestScoreStorage): Record<string, BestScore> {
+  let raw: string | null;
+  try { raw = storage.getItem(KEY); } catch { return {}; }
+  const hit = storageCache.get(storage);
+  if (hit && hit.raw === raw) return hit.all;
+  const all: Record<string, BestScore> = {};
   try {
-    const scores: unknown = JSON.parse(storage.getItem(KEY) ?? 'null');
-    const all: Record<string, BestScore> = {};
-    if (!isObject(scores)) return all;
-    for (const [key, value] of Object.entries(scores)) {
-      const best = savedBest(value);
-      if (best) all[key] = best;
+    const scores: unknown = JSON.parse(raw ?? 'null');
+    if (isObject(scores)) {
+      for (const [key, value] of Object.entries(scores)) {
+        const best = savedBest(value);
+        if (best) all[key] = best;
+      }
     }
-    return all;
-  } catch { return {}; }
+  } catch { /* damaged storage */ }
+  storageCache.set(storage, { raw, all });
+  return all;
 }
 
 export function bestScore(songId: string, playerCount: PlayerCount, scorerVersion: number, storage: BestScoreStorage = globalThis.localStorage): BestScore | null {
@@ -56,8 +65,16 @@ export function recordResults(songId: string, playerCount: PlayerCount, results:
   const previous = all[key] ?? null;
   const isNewBest = top.score > 0 && (!previous || top.score > previous.score);
   if (isNewBest) {
-    all[key] = { score: top.score, grade: top.grade, accuracy: top.accuracy, at: new Date().toISOString() };
-    try { storage.setItem(KEY, JSON.stringify(all)); } catch { /* storage unavailable */ }
+    const next: BestScore = { score: top.score, grade: top.grade, accuracy: top.accuracy, at: new Date().toISOString() };
+    const updated = { ...all, [key]: next };
+    const json = JSON.stringify(updated);
+    try {
+      storage.setItem(KEY, json);
+      storageCache.set(storage, { raw: json, all: updated });
+    } catch {
+      storageCache.delete(storage);
+    }
+    return { previous, best: next, isNewBest };
   }
-  return { previous, best: isNewBest ? all[key] : previous, isNewBest };
+  return { previous, best: previous, isNewBest };
 }

@@ -54,23 +54,36 @@ export interface MinigameOverlayOptions<W extends Widget = Widget> {
   /** When it shows (default OVERLAY_PHASES). */
   phases?: readonly MinigamePhase[];
   priority?: number;
+  /** Optional dirty key: when provided, only redraw when the key or overlay opacity changes. */
+  key?: () => string;
 }
 
 /** The game's own canvas layer (ui/useCanvasUI.ts), fading in and out with its round. */
-export function useMinigameOverlay<W extends Widget = Widget>({ draw, widgets, onActivate, phases = OVERLAY_PHASES, priority = 2.1 }: MinigameOverlayOptions<W>) {
+export function useMinigameOverlay<W extends Widget = Widget>({ draw, widgets, onActivate, phases = OVERLAY_PHASES, priority = 2.1, key }: MinigameOverlayOptions<W>) {
   const session = useMinigameSession();
-  const st = useRef({ alpha: 0 }).current;
-  const opts = useRef({ draw, phases });
-  opts.current = { draw, phases };
+  const st = useRef<{ alpha: number; drawn: string | null }>({ alpha: 0, drawn: null }).current;
+  const opts = useRef({ draw, phases, key });
+  opts.current = { draw, phases, key };
   return useCanvasUI<W>({
     priority,
     active: () => session.phase() === 'playing' && st.alpha > 0.5,
     widgets,
     onActivate,
     update: (_, s) => {
+      const prevAlpha = st.alpha;
       st.alpha = s.ease(st.alpha, opts.current.phases.includes(session.phase()) ? 1 : 0, 6);
-      // Games move every frame.
-      if (st.alpha > 0) s.invalidate();
+      if (st.alpha <= 0) return;
+      const getKey = opts.current.key;
+      if (!getKey) {
+        // Games move every frame.
+        s.invalidate();
+        return;
+      }
+      const next = getKey();
+      if (next !== st.drawn || st.alpha !== prevAlpha) {
+        st.drawn = next;
+        s.invalidate();
+      }
     },
     opacity: () => st.alpha,
     draw: (g, s) => { if (session.tick) opts.current.draw(g, s, session.tick); },

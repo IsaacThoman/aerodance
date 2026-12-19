@@ -6,7 +6,7 @@ import {
 } from '../ui/draw.ts';
 import type { Face } from '../ui/draw.ts';
 import useCanvasUI from '../ui/useCanvasUI.ts';
-import useGlassBlur, { buttonPane, panelPane } from '../ui/useGlassBlur.ts';
+import useGlassBlur, { EMPTY_GLASS_FRAME, buttonPane, panelPane } from '../ui/useGlassBlur.ts';
 import { CameraSetup, cameraWidgets } from '../connect/cameraSetup.ts';
 import type { CameraWidget } from '../connect/cameraSetup.ts';
 import { drawCalibration, drawCameraInterrupted } from '../game/calibrationCard.ts';
@@ -66,7 +66,22 @@ const NUDGE_MS = 1500;
 const TIMES_UP_SLACK_MS = 250;
 const READY_FACE: Face = ['#ffffff', '#7fd0ff', '#0a7fd8'];
 const DATA_KEYS = ['minigamePhase', 'minigameId', 'minigameReady', 'minigamePlayers', 'minigameScores', 'minigameTimeMs', 'minigameRemainingMs',
-  'minigameCountdown', 'minigamePresent', 'minigameGesture', 'minigameRaise', 'minigameCameraStatus', 'minigameHands', 'minigameCalibrationPlayers', 'minigameCalibrationProgress', 'minigameError'];
+  'minigameCountdown', 'minigamePresent', 'minigameGesture', 'minigameRaise', 'minigameCameraStatus', 'minigameHands', 'minigameCalibrationPlayers', 'minigameCalibrationProgress', 'minigameError'] as const;
+
+function syncDataset(dataset: DOMStringMap, cache: Record<string, string>, key: string, value: string) {
+  if (cache[key] === value) return;
+  cache[key] = value;
+  dataset[key] = value;
+}
+
+function presenceBits(list: readonly boolean[]): string {
+  let out = '';
+  for (let i = 0; i < list.length; i++) {
+    if (i > 0) out += '|';
+    out += list[i] ? '1' : '0';
+  }
+  return out;
+}
 
 export default function MinigameScreen({ visible = false, session, camera: source, onQuit, onRetry }: MinigameScreenProps) {
   const gl = useThree((state) => state.gl);
@@ -78,7 +93,31 @@ export default function MinigameScreen({ visible = false, session, camera: sourc
   props.current = { visible, session, source, onQuit, onRetry };
   const layouts = useRef({ g16, mg });
   layouts.current = { g16, mg };
-  const st = useRef({ alpha: 0, reported: '', screen: '' as string, session: null as MinigameSession | null, countdown: 0, dataKeys: new Set<string>() }).current;
+  const st = useRef<{
+    alpha: number;
+    reported: Record<string, string>;
+    mgKeys: Record<string, string>;
+    drawn: string;
+    finishSettled: boolean;
+    lastSnapshot: unknown;
+    lastGesture: unknown;
+    lastGestureStr: string;
+    screen: string;
+    session: MinigameSession | null;
+    countdown: number;
+  }>({
+    alpha: 0,
+    reported: {},
+    mgKeys: {},
+    drawn: '',
+    finishSettled: false,
+    lastSnapshot: null,
+    lastGesture: null,
+    lastGestureStr: '',
+    screen: '',
+    session: null,
+    countdown: 0,
+  }).current;
   const [camera] = useState(() => new CameraSetup(() => ({ source: props.current.source, connection: props.current.source.view })));
   const phase = (): MinigamePhase => props.current.session?.phase() ?? 'loading';
   const live = () => !!props.current.visible && phase() !== 'results' && st.alpha > 0.3;
@@ -139,46 +178,116 @@ export default function MinigameScreen({ visible = false, session, camera: sourc
       st.alpha = s.ease(st.alpha, p.visible ? 1 : 0, p.visible ? 4 : 8);
       const session = p.session;
       // Every screen starts without a keyboard cursor (one left on the camera preview mustn't land on Restart).
-      const screen = !session ? '' : session.phase() === 'countdown' || session.phase() === 'playing' ? 'round' : session.phase();
+      const ph = session ? session.phase() : 'loading';
+      const screen = !session ? '' : ph === 'countdown' || ph === 'playing' ? 'round' : ph;
       if (session !== st.session || screen !== st.screen) {
+        if (session !== st.session) {
+          st.drawn = '';
+          st.lastSnapshot = null;
+          st.lastGesture = null;
+          st.lastGestureStr = '';
+        }
         st.session = session;
         st.screen = screen;
         if (s.keyFocus) s.focus(null);
       }
       if (!p.visible || !session) return;
       const now = performance.now();
-      const ph = session.phase();
       if (ph === 'calibrating') camera.update();
       st.countdown = ph === 'countdown' ? Math.ceil((COUNTDOWN_MS - (now - session.countdownAt)) / 1000) : 0;
-      s.invalidate();
+      if (ph !== 'finishing') st.finishSettled = false;
+
+      const scoresStr = session.scores().join('|');
+      const remaining = session.remainingMs();
+      const presentNow = presenceBits(session.presence(now));
       const calibration = ph === 'calibrating' ? session.calibrationStatus(now) : null;
+      const calPlayers = calibration ? calibration.players.join('|') : '';
+      const calProgress = calibration ? calibration.progress.toFixed(3) : '';
+      const view = p.source.view;
+
+      // Only invalidate the 2D HUD canvas when rendered state changes (or animating).
+      let drawKey: string;
+      if (ph === 'calibrating') {
+        if (p.source.video || view.snapshot !== st.lastSnapshot) {
+          st.lastSnapshot = view.snapshot;
+          s.invalidate();
+        }
+        const pairingCode = camera.pairing()?.code ?? '';
+        drawKey = `cal~${calProgress}~${calibration?.complete ?? false}~${calPlayers}~${view.status}~${view.cameraId ?? ''}~${view.cameras?.length ?? 0}~${!!p.source.video}~${!!view.frame}~${camera.message()}~${pairingCode}~${camera.awaitingCode()}~${camera.active()}~${camera.failed()}~${camera.none()}~${camera.phone()}`;
+      } else if (ph === 'loading') {
+        drawKey = `loading~${Math.floor(s.time * 3)}`;
+      } else if (ph === 'error') {
+        drawKey = `error~${session.error}`;
+      } else if (ph === 'howto') {
+        if (session.raisedSince !== null) s.invalidate();
+        drawKey = `howto~${presentNow}~${session.raisedSince !== null}`;
+      } else if (ph === 'countdown') {
+        s.invalidate();
+        drawKey = 'countdown';
+      } else if (ph === 'results') {
+        drawKey = 'results';
+      } else {
+        const game = session.game;
+        const nudgePresent = presenceBits(session.presence(now, NUDGE_MS));
+        const secs = game.hud?.timer !== false && game.durationMs ? String(Math.ceil(remaining / 1000)) : '';
+        if (ph === 'finishing') {
+          const elapsed = now - (session.finishAt ?? now) + FINISH_MS;
+          if (elapsed < 350 || !st.finishSettled) {
+            s.invalidate();
+            if (elapsed >= 350) st.finishSettled = true;
+          }
+          const timeUp = (game.durationMs && remaining <= TIMES_UP_SLACK_MS) || !!session.outcome?.timeUp;
+          drawKey = `finishing~${scoresStr}~${nudgePresent}~${secs}~${timeUp}`;
+        } else if (ph === 'paused') {
+          drawKey = `paused~${scoresStr}~${nudgePresent}~${secs}~${usesCamera() && camera.interrupted()}~${view.status}~${camera.message()}`;
+        } else {
+          drawKey = `playing~${scoresStr}~${nudgePresent}~${secs}`;
+        }
+      }
+      if (drawKey !== st.drawn) {
+        st.drawn = drawKey;
+        s.invalidate();
+      }
+
       const last = session.lastGesture;
-      const report: Record<string, string> = {
-        minigamePhase: ph,
-        minigameId: session.game.id,
-        minigameReady: String(live()),
-        minigamePlayers: String(session.playerCount),
-        minigameScores: session.scores().join('|'),
-        minigameTimeMs: String(Math.round(session.timeMs())),
-        minigameRemainingMs: Number.isFinite(session.remainingMs()) ? String(Math.round(session.remainingMs())) : '',
-        minigameCountdown: ph === 'countdown' ? String(st.countdown) : '',
-        minigamePresent: session.presence(now).map((on) => (on ? 1 : 0)).join('|'),
-        minigameGesture: last ? [last.player, last.type, last.direction, last.hand].filter((v) => v !== undefined).join(':') : '',
-        minigameRaise: ph === 'howto' && session.raisedSince !== null ? clamp01((now - session.raisedSince) / RAISE_START_MS).toFixed(2) : '',
-        minigameCameraStatus: p.source.view.status,
-        minigameHands: session.handTracking() ?? '',
-        minigameCalibrationPlayers: calibration?.players.join('|') ?? '',
-        minigameCalibrationProgress: calibration ? calibration.progress.toFixed(3) : '',
-        minigameError: session.error,
-        ...session.reported,
-      };
-      const json = JSON.stringify(report);
-      if (json !== st.reported) {
-        st.reported = json;
-        const { dataset } = gl.domElement;
-        for (const key of st.dataKeys) if (!(key in report)) delete dataset[key];
-        st.dataKeys = new Set(Object.keys(report));
-        Object.assign(dataset, report);
+      if (last !== st.lastGesture) {
+        st.lastGesture = last;
+        st.lastGestureStr = last ? [last.player, last.type, last.direction, last.hand].filter((v) => v !== undefined).join(':') : '';
+      }
+
+      const { dataset } = gl.domElement;
+      const reported = st.reported;
+      syncDataset(dataset, reported, 'minigamePhase', ph);
+      syncDataset(dataset, reported, 'minigameId', session.game.id);
+      syncDataset(dataset, reported, 'minigameReady', String(live()));
+      syncDataset(dataset, reported, 'minigamePlayers', String(session.playerCount));
+      syncDataset(dataset, reported, 'minigameScores', scoresStr);
+      syncDataset(dataset, reported, 'minigameTimeMs', String(Math.round(session.timeMs())));
+      syncDataset(dataset, reported, 'minigameRemainingMs', Number.isFinite(remaining) ? String(Math.round(remaining)) : '');
+      syncDataset(dataset, reported, 'minigameCountdown', ph === 'countdown' ? String(st.countdown) : '');
+      syncDataset(dataset, reported, 'minigamePresent', presentNow);
+      syncDataset(dataset, reported, 'minigameGesture', st.lastGestureStr);
+      syncDataset(dataset, reported, 'minigameRaise', ph === 'howto' && session.raisedSince !== null ? clamp01((now - session.raisedSince) / RAISE_START_MS).toFixed(2) : '');
+      syncDataset(dataset, reported, 'minigameCameraStatus', view.status);
+      syncDataset(dataset, reported, 'minigameHands', session.handTracking() ?? '');
+      syncDataset(dataset, reported, 'minigameCalibrationPlayers', calPlayers);
+      syncDataset(dataset, reported, 'minigameCalibrationProgress', calProgress);
+      syncDataset(dataset, reported, 'minigameError', session.error);
+
+      const mgReported = session.reported;
+      const mgKeys = st.mgKeys;
+      for (const key in mgReported) {
+        const val = mgReported[key];
+        if (mgKeys[key] !== val) {
+          mgKeys[key] = val;
+          dataset[key] = val;
+        }
+      }
+      for (const key in mgKeys) {
+        if (!(key in mgReported)) {
+          delete mgKeys[key];
+          delete dataset[key];
+        }
       }
     },
     opacity: () => st.alpha,
@@ -330,14 +439,14 @@ export default function MinigameScreen({ visible = false, session, camera: sourc
   // Frosted glass in the how-to card, its Start button and the pause panel.
   useGlassBlur(() => {
     const p = props.current;
+    if (st.alpha < 0.005 || !p.visible || !p.session) return EMPTY_GLASS_FRAME;
     const { g16: G, mg: M } = layouts.current;
     const ph = phase();
-    const panes = !p.visible || !p.session ? []
-      : ph === 'calibrating' ? [panelPane(G.GAME_CALIBRATION_CARD, 30)]
-        : ph === 'howto' ? [panelPane(M.MG_HOWTO), buttonPane(ui, 'start', M.MG_HOWTO_START)]
-          : ph === 'paused' ? [panelPane(G.GAME_PAUSE_PANEL)]
-            : ph === 'error' ? [buttonPane(ui, 'leave', M.MG_HOWTO_START)] : [];
-    return { panes, alpha: st.alpha };
+    const panes = ph === 'calibrating' ? [panelPane(G.GAME_CALIBRATION_CARD, 30)]
+      : ph === 'howto' ? [panelPane(M.MG_HOWTO), buttonPane(ui, 'start', M.MG_HOWTO_START)]
+        : ph === 'paused' ? [panelPane(G.GAME_PAUSE_PANEL)]
+          : ph === 'error' ? [buttonPane(ui, 'leave', M.MG_HOWTO_START)] : null;
+    return panes ? { panes, alpha: st.alpha } : EMPTY_GLASS_FRAME;
   }, { priority: 2.25 });
 
   // A hidden tab pauses the round.
@@ -351,9 +460,12 @@ export default function MinigameScreen({ visible = false, session, camera: sourc
 
   useEffect(() => {
     if (!visible) {
-      for (const key of [...DATA_KEYS, ...st.dataKeys]) delete gl.domElement.dataset[key];
-      st.dataKeys.clear();
-      st.reported = '';
+      const { dataset } = gl.domElement;
+      for (const key of DATA_KEYS) delete dataset[key];
+      for (const key in st.mgKeys) delete dataset[key];
+      st.mgKeys = {};
+      st.reported = {};
+      st.drawn = '';
     }
     ui.invalidate();
   }, [visible, gl, st, ui]);
