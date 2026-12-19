@@ -61,7 +61,12 @@ const toBase64 = (bytes: Uint8Array) => {
   for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
   return btoa(binary);
 };
-const fromBase64 = (text: string) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
+const fromBase64 = (text: string): Uint8Array<ArrayBuffer> => {
+  const binary = atob(text);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+  return out;
+};
 
 const zipFile = (value: unknown): ZipFile | null =>
   isObject(value) && typeof value.name === 'string' && Number.isSafeInteger(value.size) && Number.isFinite(value.modified)
@@ -169,11 +174,18 @@ export function appSongsStore({ key, fetcher = fetch, cache = globalThis.localSt
     try { body = await response.json(); }
     catch (error) { throw Error(`Saved songs aren't available in this app (${errorText(error)}).`, { cause: error }); }
     const files = isObject(body) && isArray(body.files) ? body.files.flatMap((f) => zipFile(f) ?? []) : [];
-    const read = await Promise.all(files.map(async (file) => ({ file, contents: await contents(file) })));
+    const keptMap = keptContents();
+    let dirty = false;
+    const read = await Promise.all(files.map(async (file) => {
+      const prev = keptMap.get(file.name);
+      const c = await contents(file);
+      if (prev !== c) dirty = true;
+      return { file, contents: c };
+    }));
     // Only what's still there is kept.
     const names = new Set(files.map((file) => file.name));
-    for (const name of keptContents().keys()) if (!names.has(name)) keptContents().delete(name);
-    saveContents();
+    for (const name of keptMap.keys()) if (!names.has(name)) { keptMap.delete(name); dirty = true; }
+    if (dirty) saveContents();
     const songs = new Map<string, Song>();
     const record = (id: string, file: ZipFile, c: Contents, entry: CatalogSong): CustomSongRecord =>
       ({ id, entry, sizes: new Map(c.sizes), importedAt: new Date(file.modified).toISOString() });

@@ -86,11 +86,26 @@ export function drawClock(ctx: AudioClock, tv = () => hostState().tv) {
 // Longest the end of a song waits to be heard after it is rendered, should the clock stall.
 export const LONGEST_TAIL_MS = 5000;
 
+// Reuse decoded AudioBuffers per (AudioContext, Blob) so preview → dance and retries skip decodeAudioData.
+const decodedBuffers = new WeakMap<AudioContext, WeakMap<Blob, Promise<AudioBuffer>>>();
+function decodeAudio(ctx: AudioContext, blob: Blob): Promise<AudioBuffer> {
+  let byBlob = decodedBuffers.get(ctx);
+  if (!byBlob) { byBlob = new WeakMap(); decodedBuffers.set(ctx, byBlob); }
+  let pending = byBlob.get(blob);
+  if (!pending) {
+    const cache = byBlob;
+    pending = blob.arrayBuffer().then((bytes) => ctx.decodeAudioData(bytes));
+    pending.catch(() => { if (cache.get(blob) === pending) cache.delete(blob); });
+    cache.set(blob, pending);
+  }
+  return pending;
+}
+
 /** untilHeard: false ends as soon as the end is rendered, for a looping preview that nobody is
  * judged on: waiting for the end to be heard would put the output latency between its loops. */
 export async function createSongPlayer(blob: Blob, { startMs, endMs }: SongRange, { untilHeard = true } = {}): Promise<SongPlayer> {
   const { ctx, music } = getMixer();
-  const buffer = await ctx.decodeAudioData(await blob.arrayBuffer());
+  const buffer = await decodeAudio(ctx, blob);
   const end = Math.min(endMs, buffer.duration * 1000);
   const out = ctx.createGain();
   out.connect(music);

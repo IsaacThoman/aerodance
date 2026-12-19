@@ -3,7 +3,7 @@ import type { Landmark, PlayerCount, Point3 } from '../pose/choreography.ts';
 import { isPoseModelId } from '../pose/browser/models.ts';
 import type { PoseModelId } from '../pose/browser/models.ts';
 import { HAND_TRACKING, isPoseDetail, validateWebcamRecord } from '../pose/webcamRecord.ts';
-import type { HandTracking, LivePose, PoseDetail, WebcamRecord } from '../pose/webcamRecord.ts';
+import type { HandTracking, PoseDetail, WebcamRecord } from '../pose/webcamRecord.ts';
 import type { WebcamStatus } from '../pose/browser/WebcamPoseSource.ts';
 import type { PoseDelegate } from '../pose/browser/pose.worker.ts';
 
@@ -106,18 +106,53 @@ export function parsePhoneMessage(data: unknown): PhoneMessage | null {
 // Five decimals is a hundredth of a pixel at 640 px, and a third of the message. The extras
 // take four: a tenth of a millimetre in the world landmarks, a tenth of a pixel in a hand's
 // points (each record with them is about 5 KB more).
-const round = (n: number, places: number) => Math.round(n * 10 ** places) / 10 ** places;
-const unit = (n: number | null) => (n === null ? null : round(n, 3));
-const landmark = (j: Landmark, places: number): Landmark => ({ x: round(j.x, places), y: round(j.y, places), z: round(j.z, places), confidence: unit(j.confidence) });
-const point = (p: Point3): Point3 => ({ x: round(p.x, 4), y: round(p.y, 4), z: round(p.z, 4) });
+const fmt = (n: number) => (Number.isFinite(n) ? n : 'null');
+const r4 = (n: number) => fmt(Math.round(n * 1e4) / 1e4);
+const r3 = (n: number) => fmt(Math.round(n * 1e3) / 1e3);
+const unit = (n: number | null) => (n === null ? 'null' : r3(n));
+
+function appendLandmarks(lms: readonly Landmark[], scale: number): string {
+  let out = '[';
+  for (let i = 0; i < lms.length; i++) {
+    const j = lms[i];
+    if (i > 0) out += ',';
+    const x = fmt(Math.round(j.x * scale) / scale);
+    const y = fmt(Math.round(j.y * scale) / scale);
+    const z = fmt(Math.round(j.z * scale) / scale);
+    out += `{"x":${x},"y":${y},"z":${z},"confidence":${unit(j.confidence)}}`;
+  }
+  return out + ']';
+}
+
+function appendPoints(pts: readonly Point3[]): string {
+  let out = '[';
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    if (i > 0) out += ',';
+    out += `{"x":${r4(p.x)},"y":${r4(p.y)},"z":${r4(p.z)}}`;
+  }
+  return out + ']';
+}
 
 /** A pose record as the phone sends it: the same record, its landmarks (and any world landmarks and hands) rounded. */
 export function poseMessage(record: WebcamRecord): string {
-  const poses: LivePose[] = record.poses.map((pose) => ({
-    playerId: pose.playerId,
-    landmarks: pose.landmarks.map((j) => landmark(j, 5)),
-    ...(pose.world ? { world: pose.world.map(point) } : {}),
-    ...(pose.hands ? { hands: pose.hands.map((hand) => ({ side: hand.side, landmarks: hand.landmarks.map((j) => landmark(j, 4)), world: hand.world.map(point), score: unit(hand.score)! })) } : {}),
-  }));
-  return JSON.stringify({ type: 'pose', record: { ...record, poses } });
+  const { input, poses } = record;
+  let out = `{"type":"pose","record":{"schema":${JSON.stringify(record.schema)},"schemaVersion":${fmt(record.schemaVersion)},"type":${JSON.stringify(record.type)},"sessionId":${JSON.stringify(record.sessionId)},"seq":${fmt(record.seq)},"playerCount":${fmt(record.playerCount)},"input":{"width":${fmt(input.width)},"height":${fmt(input.height)},"mirrored":${input.mirrored}},"modelId":${JSON.stringify(record.modelId)},"mediaTimeMs":${fmt(record.mediaTimeMs)},"frameBrowserTimeMs":${fmt(record.frameBrowserTimeMs)},"resultBrowserTimeMs":${fmt(record.resultBrowserTimeMs)},"timingMethod":${JSON.stringify(record.timingMethod)},"poses":[`;
+  for (let p = 0; p < poses.length; p++) {
+    const pose = poses[p];
+    if (p > 0) out += ',';
+    out += `{"playerId":${fmt(pose.playerId)},"landmarks":${appendLandmarks(pose.landmarks, 1e5)}`;
+    if (pose.world) out += `,"world":${appendPoints(pose.world)}`;
+    if (pose.hands) {
+      out += ',"hands":[';
+      for (let h = 0; h < pose.hands.length; h++) {
+        const hand = pose.hands[h];
+        if (h > 0) out += ',';
+        out += `{"side":${JSON.stringify(hand.side)},"landmarks":${appendLandmarks(hand.landmarks, 1e4)},"world":${appendPoints(hand.world)},"score":${r3(hand.score)}}`;
+      }
+      out += ']';
+    }
+    out += '}';
+  }
+  return out + ']}}';
 }

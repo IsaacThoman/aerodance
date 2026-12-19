@@ -43,6 +43,8 @@ export interface TransferChannel {
   onText: ((text: string) => void) | null;
   onBinary: ((bytes: ArrayBuffer) => void) | null;
   onClose: (() => void) | null;
+  /** Optional wake-up when bufferedAmount drains (e.g. RTCDataChannel bufferedamountlow). */
+  onDrain?: (() => void) | null;
   close(): void;
 }
 
@@ -93,13 +95,12 @@ export function parseTransferMessage(value: unknown): TransferMessage | null {
 export async function savedSongZip(songId: string, store: CustomSongStore = songStore()) {
   const record = await store.get(songId);
   if (!record) return undefined;
-  const files = new Map<string, Uint8Array>();
-  for (const path of record.sizes.keys()) {
+  const entries = await Promise.all([...record.sizes.keys()].map(async (path): Promise<[string, Uint8Array]> => {
     const bytes = await store.file(songId, path);
     if (!bytes) throw Error(`Its ${path} is missing.`);
-    files.set(`${songId}/${path}`, bytes);
-  }
-  return { title: record.entry.title, zip: makeZip(files) };
+    return [`${songId}/${path}`, bytes];
+  }));
+  return { title: record.entry.title, zip: makeZip(new Map(entries)) };
 }
 
 /** A song going one way: queued, on its way, being checked by the receiver, or done. */
@@ -163,6 +164,11 @@ export function createSongTransfer({ channel, device, store = songStore(), onCha
   let sending: { item: TransferItem; zip: Uint8Array<ArrayBuffer>; acked: number } | null = null;
   // The song coming in: its bytes so far.
   let receiving: { item: TransferItem; bytes: Uint8Array<ArrayBuffer> } | null = null;
+  // Reused scratch buffer for piece framing (channel.sendBinary copies synchronously).
+  const scratch = new Uint8Array(HEADER_BYTES + PIECE_BYTES);
+  const scratchHeader = new DataView(scratch.buffer);
+  let drainTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearDrain = () => { clearTimeout(drainTimer); drainTimer = undefined; };
   const changed = () => onChange?.(st);
   const message = (msg: TransferMessage) => {
     if (st.closed) return;
@@ -205,23 +211,30 @@ export function createSongTransfer({ channel, device, store = songStore(), onCha
     pump();
   };
   // Sends pieces while fewer than WINDOW_BYTES are unacknowledged.
-  const pump = () => {
+  const pump = (notify = true) => {
     if (!sending || st.closed) return;
+    clearDrain();
     const { item, zip } = sending;
+    let sent = false;
     while (item.done < zip.byteLength && item.done - sending.acked < WINDOW_BYTES && channel.bufferedAmount < WINDOW_BYTES) {
       const end = Math.min(zip.byteLength, item.done + PIECE_BYTES);
-      const piece = new Uint8Array(HEADER_BYTES + end - item.done);
-      const header = new DataView(piece.buffer);
-      header.setUint32(0, item.id, true);
-      header.setUint32(4, item.done, true);
-      piece.set(zip.subarray(item.done, end), HEADER_BYTES);
-      try { channel.sendBinary(piece); }
+      const len = end - item.done;
+      scratchHeader.setUint32(0, item.id, true);
+      scratchHeader.setUint32(4, item.done, true);
+      scratch.set(zip.subarray(item.done, end), HEADER_BYTES);
+      try { channel.sendBinary(scratch.subarray(0, HEADER_BYTES + len)); }
       catch (error) { finishSending(false, `“${item.title}” couldn't be sent: ${errorText(error)}`); return; }
       item.done = end;
+      sent = true;
     }
-    changed();
+    // If paused on local send buffer backpressure with window remaining, schedule a drain retry.
+    if (item.done < zip.byteLength && item.done - sending.acked < WINDOW_BYTES && channel.bufferedAmount >= WINDOW_BYTES) {
+      drainTimer = setTimeout(() => { drainTimer = undefined; pump(false); }, 20);
+    }
+    if (notify || sent) changed();
   };
   const finishSending = (ok: boolean, why: string) => {
+    clearDrain();
     if (!sending) return;
     const { item } = sending;
     sending = null;
@@ -247,7 +260,7 @@ export function createSongTransfer({ channel, device, store = songStore(), onCha
       // Without asking: the same revision is replaced (another copy of it was sent on purpose)
       // unless it's the same copy, and a later one is kept.
       let later = false;
-      const result = await importSongZip(new Blob([bytes], { type: 'application/zip' }), {
+      const result = await importSongZip(bytes, {
         store, confirmReplace: (saved, incoming) => {
           later = saved.bundleRevision > incoming.bundleRevision;
           return saved.bundleRevision === incoming.bundleRevision && saved.sha256 !== incoming.sha256;
@@ -297,6 +310,7 @@ export function createSongTransfer({ channel, device, store = songStore(), onCha
           sending.acked = Math.max(sending.acked, Math.min(msg.received, sending.zip.byteLength));
           if (sending.acked >= sending.zip.byteLength && sending.item.status === 'sending') sending.item.status = 'checking';
           pump();
+          return;
         }
         break;
       case 'result':
@@ -328,9 +342,12 @@ export function createSongTransfer({ channel, device, store = songStore(), onCha
     changed();
   };
 
+  channel.onDrain = () => pump(false);
+
   channel.onClose = () => {
     if (st.closed) return;
     st.closed = true;
+    clearDrain();
     const lost = `The connection to ${peerName()} closed.`;
     for (const item of st.outgoing) if (item.status === 'waiting' || item.status === 'sending' || item.status === 'checking') { item.status = 'failed'; item.text = lost; }
     sending = null;

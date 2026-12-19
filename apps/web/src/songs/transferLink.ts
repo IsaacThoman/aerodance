@@ -7,6 +7,7 @@ import type { EventStream } from '../../../../packages/pairing/browser/signalCha
 import type { CreatedRoom, JoinedRoom, PairingEvent } from '../../../../packages/pairing/signals.ts';
 import { client } from '../host.ts';
 import { pairingBase, pairingOrigin } from '../pose/PhonePoseSource.ts';
+import { WINDOW_BYTES } from './songTransfer.ts';
 import type { TransferChannel } from './songTransfer.ts';
 
 /*
@@ -92,17 +93,19 @@ export function transferCode(search = globalThis.location?.search ?? '') {
 /** A WebRTC data channel as a TransferChannel; ended() after its onClose once it closes. */
 function dataChannel(dc: RTCDataChannel, ended: () => void): TransferChannel {
   dc.binaryType = 'arraybuffer';
+  dc.bufferedAmountLowThreshold = WINDOW_BYTES >> 1;
   const channel: TransferChannel = {
     get bufferedAmount() { return dc.bufferedAmount; },
     sendText: (text) => dc.send(text),
     sendBinary: (bytes) => dc.send(bytes),
-    onText: null, onBinary: null, onClose: null,
+    onText: null, onBinary: null, onClose: null, onDrain: null,
     close: () => dc.close(),
   };
   dc.onmessage = ({ data }) => {
     if (typeof data === 'string') channel.onText?.(data);
     else if (data instanceof ArrayBuffer) channel.onBinary?.(data);
   };
+  dc.onbufferedamountlow = () => channel.onDrain?.();
   // The browser closes it as the connection goes, too.
   dc.onclose = () => { channel.onClose?.(); ended(); };
   return channel;
