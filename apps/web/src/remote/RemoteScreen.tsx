@@ -148,6 +148,7 @@ export default function RemoteScreen({ canvas, bufferWidth, bufferHeight, page, 
     },
     // (Not while the remote is put away: the canvas may still think a finger is down.)
     onDrag: (wdg) => { if (st.held !== wdg.id && props.current.shown) hold(wdg.id); },
+    onDragEnd: (_wdg, s) => { if (st.held) { release(); s.invalidate(); } },
     update: (_dt, s) => {
       // Let go: the canvas UI's drag has ended.
       if (st.held && s.drag?.id !== st.held) { release(); s.invalidate(); }

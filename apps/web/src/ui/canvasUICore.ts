@@ -68,6 +68,7 @@ export interface CanvasUIOptions<W extends Widget = Widget> {
   active?: (ui: CanvasUI<W>) => boolean;
   onActivate?: (wdg: W, ui: CanvasUI<W>) => void;
   onDrag?: (wdg: W, point: Point, ui: CanvasUI<W>) => void;
+  onDragEnd?: (wdg: W, ui: CanvasUI<W>) => void;
   /** Left (-1) / Right (1) on the keyboard cursor's widget (repeat: the key is held): true when it used the key. */
   onStep?: (wdg: W, dir: -1 | 1, ui: CanvasUI<W>, repeat: boolean) => boolean;
   onKey?: (event: KeyboardEvent, ui: CanvasUI<W>) => void;
@@ -256,7 +257,12 @@ export function attachCanvasUIEvents<W extends Widget>(
     getOpts().onActivate?.(wdg, s);
   };
   const releaseAt = (p: Point) => {
-    if (s.drag) { s.drag = null; return; }
+    if (s.drag) {
+      const prev = s.drag;
+      s.drag = null;
+      getOpts().onDragEnd?.(prev, s);
+      return;
+    }
     const id = s.pressed;
     s.pressed = null;
     if (!id) return;
@@ -284,8 +290,10 @@ export function attachCanvasUIEvents<W extends Widget>(
   const onCancel = (e: PointerEvent) => {
     if (el.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId);
     down = null;
+    const prev = s.drag;
     s.drag = null;
     s.pressed = null;
+    if (prev) getOpts().onDragEnd?.(prev, s);
   };
   const onWheel = (e: WheelEvent) => {
     if (!(s.maxScroll > 0) || !active()) return;
