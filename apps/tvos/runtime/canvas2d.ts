@@ -71,7 +71,11 @@ export class Path2D {
   arcTo(x1: number, y1: number, x2: number, y2: number, r: number) { this._cmds.push([OP.C_ARC_TO, x1, y1, x2, y2, r]); }
   ellipse(x: number, y: number, rx: number, ry: number, rot: number, a0: number, a1: number, ccw = false) { this._cmds.push([OP.C_ELLIPSE, x, y, rx, ry, rot, a0, a1, +ccw]); }
   rect(x: number, y: number, w: number, h: number) { this._cmds.push([OP.C_RECT, x, y, w, h]); }
-  roundRect(x: number, y: number, w: number, h: number, radii?: number | DOMPointInit | (number | DOMPointInit)[]) { this._cmds.push([OP.C_ROUND_RECT, x, y, w, h, ...cornerRadii(radii)]); }
+  roundRect(x: number, y: number, w: number, h: number, radii?: number | DOMPointInit | (number | DOMPointInit)[]) {
+    if (typeof radii === 'number') this._cmds.push([OP.C_ROUND_RECT, x, y, w, h, radii, radii, radii, radii, radii, radii, radii, radii]);
+    else if (radii === undefined) this._cmds.push([OP.C_ROUND_RECT, x, y, w, h, 0, 0, 0, 0, 0, 0, 0, 0]);
+    else this._cmds.push([OP.C_ROUND_RECT, x, y, w, h, ...cornerRadii(radii)]);
+  }
 }
 
 function emitPathCommand(c: PathCommand) {
@@ -102,8 +106,9 @@ interface State {
   /** The version of a gradient or pattern style last sent (-1 for colours). */
   fillSent: number; strokeSent: number;
 }
+const EMPTY_DASH: number[] = [];
 const defaultState = (): State => ({
-  fill: '#000000', stroke: '#000000', lineWidth: 1, lineCap: 'butt', lineJoin: 'miter', miterLimit: 10, dash: [], dashOffset: 0,
+  fill: '#000000', stroke: '#000000', lineWidth: 1, lineCap: 'butt', lineJoin: 'miter', miterLimit: 10, dash: EMPTY_DASH, dashOffset: 0,
   alpha: 1, composite: 'source-over', shadowBlur: 0, shadowColor: 'rgba(0, 0, 0, 0)', shadowX: 0, shadowY: 0,
   font: '10px sans-serif', fontId: -1, textAlign: 'start', textBaseline: 'alphabetic', letterSpacing: '0px', letterSpacingPx: 0,
   smoothing: true, smoothingQuality: 'low', filter: 'none', direction: 'ltr', m: [1, 0, 0, 1, 0, 0], fillSent: -1, strokeSent: -1,
@@ -154,7 +159,19 @@ export class CanvasRenderingContext2D {
 
   _op(op: number, words: number) { counters.canvasOps++; if (selected !== this._id) select(this._id); return begin(op, words); }
 
-  save() { this._stack.push({ ...this._s, dash: this._s.dash.slice(), m: [...this._s.m] }); this._op(OP.C_SAVE, 1); end(); }
+  save() {
+    const s = this._s, m = s.m;
+    this._stack.push({
+      fill: s.fill, stroke: s.stroke, lineWidth: s.lineWidth, lineCap: s.lineCap, lineJoin: s.lineJoin,
+      miterLimit: s.miterLimit, dash: s.dash.length ? s.dash.slice() : EMPTY_DASH, dashOffset: s.dashOffset,
+      alpha: s.alpha, composite: s.composite, shadowBlur: s.shadowBlur, shadowColor: s.shadowColor,
+      shadowX: s.shadowX, shadowY: s.shadowY, font: s.font, fontId: s.fontId, textAlign: s.textAlign,
+      textBaseline: s.textBaseline, letterSpacing: s.letterSpacing, letterSpacingPx: s.letterSpacingPx,
+      smoothing: s.smoothing, smoothingQuality: s.smoothingQuality, filter: s.filter, direction: s.direction,
+      m: [m[0], m[1], m[2], m[3], m[4], m[5]], fillSent: s.fillSent, strokeSent: s.strokeSent,
+    });
+    this._op(OP.C_SAVE, 1); end();
+  }
   restore() {
     const s = this._stack.pop();
     if (!s) return;
@@ -169,7 +186,7 @@ export class CanvasRenderingContext2D {
   _matrix(a: number, b: number, c: number, d: number, e: number, f: number, set: boolean) {
     const m = this._s.m;
     if (set) { m[0] = a; m[1] = b; m[2] = c; m[3] = d; m[4] = e; m[5] = f; } else {
-      const [ma, mb, mc, md, me, mf] = m;
+      const ma = m[0], mb = m[1], mc = m[2], md = m[3], me = m[4], mf = m[5];
       m[0] = ma * a + mc * b; m[1] = mb * a + md * b; m[2] = ma * c + mc * d; m[3] = mb * c + md * d;
       m[4] = ma * e + mc * f + me; m[5] = mb * e + md * f + mf;
     }
@@ -187,7 +204,8 @@ export class CanvasRenderingContext2D {
   scale(x: number, y: number) { this._matrix(x, 0, 0, y, 0, 0, false); }
   rotate(angle: number) { const c = Math.cos(angle), s = Math.sin(angle); this._matrix(c, s, -s, c, 0, 0, false); }
   getTransform() {
-    const [a, b, c, d, e, f] = this._s.m;
+    const m = this._s.m;
+    const a = m[0], b = m[1], c = m[2], d = m[3], e = m[4], f = m[5];
     return { a, b, c, d, e, f, m11: a, m12: b, m21: c, m22: d, m41: e, m42: f, is2D: true, isIdentity: a === 1 && b === 0 && c === 0 && d === 1 && e === 0 && f === 0 };
   }
 
@@ -238,26 +256,42 @@ export class CanvasRenderingContext2D {
   get lineWidth() { return this._s.lineWidth; }
   set lineWidth(v: number) { if (v > 0 && Number.isFinite(v) && v !== this._s.lineWidth) { this._s.lineWidth = v; this._f(OP.C_LINE_WIDTH, v); } }
   get lineCap() { return this._s.lineCap; }
-  set lineCap(v: string) { const k = CAPS.indexOf(v); if (k >= 0 && v !== this._s.lineCap) { this._s.lineCap = v; this._i(OP.C_LINE_CAP, k); } }
+  set lineCap(v: string) { if (v === this._s.lineCap) return; const k = CAPS.indexOf(v); if (k >= 0) { this._s.lineCap = v; this._i(OP.C_LINE_CAP, k); } }
   get lineJoin() { return this._s.lineJoin; }
-  set lineJoin(v: string) { const k = JOINS.indexOf(v); if (k >= 0 && v !== this._s.lineJoin) { this._s.lineJoin = v; this._i(OP.C_LINE_JOIN, k); } }
+  set lineJoin(v: string) { if (v === this._s.lineJoin) return; const k = JOINS.indexOf(v); if (k >= 0) { this._s.lineJoin = v; this._i(OP.C_LINE_JOIN, k); } }
   get miterLimit() { return this._s.miterLimit; }
   set miterLimit(v: number) { if (v > 0 && v !== this._s.miterLimit) { this._s.miterLimit = v; this._f(OP.C_MITER_LIMIT, v); } }
   getLineDash() { return this._s.dash.slice(); }
   setLineDash(segments: number[]) {
-    if (segments.some((x) => !Number.isFinite(x) || x < 0)) return;
-    const dash = segments.length % 2 ? [...segments, ...segments] : segments.slice();
+    const n = segments.length;
+    if (n === 0) {
+      if (this._s.dash.length === 0) return;
+      this._s.dash = EMPTY_DASH;
+      const p = this._op(OP.C_LINE_DASH, 2); I[p + 1] = 0; end();
+      return;
+    }
+    for (let i = 0; i < n; i++) if (!Number.isFinite(segments[i]) || segments[i] < 0) return;
+    const targetLen = n & 1 ? n * 2 : n;
+    const cur = this._s.dash;
+    if (cur.length === targetLen) {
+      let same = true;
+      for (let i = 0; i < targetLen; i++) if (cur[i] !== segments[i % n]) { same = false; break; }
+      if (same) return;
+    }
+    const dash = new Array<number>(targetLen);
+    for (let i = 0; i < n; i++) dash[i] = segments[i];
+    if (n & 1) for (let i = 0; i < n; i++) dash[n + i] = segments[i];
     this._s.dash = dash;
-    const p = this._op(OP.C_LINE_DASH, 2 + dash.length); I[p + 1] = dash.length;
-    for (let i = 0; i < dash.length; i++) F[p + 2 + i] = dash[i];
+    const p = this._op(OP.C_LINE_DASH, 2 + targetLen); I[p + 1] = targetLen;
+    for (let i = 0; i < targetLen; i++) F[p + 2 + i] = dash[i];
     end();
   }
   get lineDashOffset() { return this._s.dashOffset; }
-  set lineDashOffset(v: number) { if (Number.isFinite(v)) { this._s.dashOffset = v; this._f(OP.C_LINE_DASH_OFFSET, v); } }
+  set lineDashOffset(v: number) { if (v !== this._s.dashOffset && Number.isFinite(v)) { this._s.dashOffset = v; this._f(OP.C_LINE_DASH_OFFSET, v); } }
   get globalAlpha() { return this._s.alpha; }
   set globalAlpha(v: number) { if (v >= 0 && v <= 1 && v !== this._s.alpha) { this._s.alpha = v; this._f(OP.C_GLOBAL_ALPHA, v); } }
   get globalCompositeOperation() { return this._s.composite; }
-  set globalCompositeOperation(v: string) { const k = COMPOSITE.indexOf(v); if (k >= 0 && v !== this._s.composite) { this._s.composite = v; this._i(OP.C_COMPOSITE, k); } }
+  set globalCompositeOperation(v: string) { if (v === this._s.composite) return; const k = COMPOSITE.indexOf(v); if (k >= 0) { this._s.composite = v; this._i(OP.C_COMPOSITE, k); } }
   get shadowBlur() { return this._s.shadowBlur; }
   set shadowBlur(v: number) { if (v >= 0 && Number.isFinite(v) && v !== this._s.shadowBlur) { this._s.shadowBlur = v; this._f(OP.C_SHADOW_BLUR, v); } }
   get shadowColor() { return normalizeColor(this._s.shadowColor); }
@@ -295,9 +329,9 @@ export class CanvasRenderingContext2D {
     this._i(OP.C_FONT, f);
   }
   get textAlign() { return this._s.textAlign; }
-  set textAlign(v: string) { const k = ALIGNS.indexOf(v); if (k >= 0 && v !== this._s.textAlign) { this._s.textAlign = v; this._i(OP.C_TEXT_ALIGN, k); } }
+  set textAlign(v: string) { if (v === this._s.textAlign) return; const k = ALIGNS.indexOf(v); if (k >= 0) { this._s.textAlign = v; this._i(OP.C_TEXT_ALIGN, k); } }
   get textBaseline() { return this._s.textBaseline; }
-  set textBaseline(v: string) { const k = BASELINES.indexOf(v); if (k >= 0 && v !== this._s.textBaseline) { this._s.textBaseline = v; this._i(OP.C_TEXT_BASELINE, k); } }
+  set textBaseline(v: string) { if (v === this._s.textBaseline) return; const k = BASELINES.indexOf(v); if (k >= 0) { this._s.textBaseline = v; this._i(OP.C_TEXT_BASELINE, k); } }
   get letterSpacing() { return this._s.letterSpacing; }
   set letterSpacing(v: string) {
     if (v === this._s.letterSpacing) return;
@@ -321,7 +355,10 @@ export class CanvasRenderingContext2D {
       counters.measureMisses++;
       N.measureText(f, String(text), ls, metricsScratch);
       m = new TextMetricsLite(metricsScratch);
-      if (measured.size > 4096) measured.clear();
+      if (measured.size >= 4096) {
+        const oldest = measured.keys().next().value;
+        if (oldest !== undefined) measured.delete(oldest);
+      }
       measured.set(key, m);
     }
     return m;
@@ -355,9 +392,17 @@ export class CanvasRenderingContext2D {
   }
   rect(x: number, y: number, w: number, h: number) { const p = this._op(OP.C_RECT, 5); F[p + 1] = x; F[p + 2] = y; F[p + 3] = w; F[p + 4] = h; end(); }
   roundRect(x: number, y: number, w: number, h: number, radii?: number | DOMPointInit | (number | DOMPointInit)[]) {
-    const r = cornerRadii(radii);
     const p = this._op(OP.C_ROUND_RECT, 13); F[p + 1] = x; F[p + 2] = y; F[p + 3] = w; F[p + 4] = h;
-    for (let i = 0; i < 8; i++) F[p + 5 + i] = r[i];
+    if (typeof radii === 'number') {
+      F[p + 5] = radii; F[p + 6] = radii; F[p + 7] = radii; F[p + 8] = radii;
+      F[p + 9] = radii; F[p + 10] = radii; F[p + 11] = radii; F[p + 12] = radii;
+    } else if (radii === undefined) {
+      F[p + 5] = 0; F[p + 6] = 0; F[p + 7] = 0; F[p + 8] = 0;
+      F[p + 9] = 0; F[p + 10] = 0; F[p + 11] = 0; F[p + 12] = 0;
+    } else {
+      const r = cornerRadii(radii);
+      for (let i = 0; i < 8; i++) F[p + 5 + i] = r[i];
+    }
     end();
   }
   /** Replays a Path2D into the native scratch path (1); returns the path id to draw. */
@@ -418,7 +463,7 @@ export class CanvasRenderingContext2D {
   }
   putImageData(img: ImageData, dx: number, dy: number, sx = 0, sy = 0, sw = img.width, sh = img.height) {
     const bytes = new Uint8Array(img.data.buffer, img.data.byteOffset, img.data.byteLength);
-    const head = 9, inline = bytes.byteLength <= 64 * 1024;
+    const head = 9, inline = bytes.byteLength <= 240 * 1024;
     const p = this._op(OP.C_PUT_IMAGE_DATA, head + 3 + (inline ? (bytes.byteLength + 3) >> 2 : 0));
     I[p + 1] = img.width; I[p + 2] = img.height; I[p + 3] = dx; I[p + 4] = dy; I[p + 5] = sx; I[p + 6] = sy; I[p + 7] = sw; I[p + 8] = sh;
     const q = p + head;

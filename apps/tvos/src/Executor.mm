@@ -43,8 +43,30 @@ static int BytesPerPixel(GLenum format, GLenum type) {
 Executor::Executor(DisplayTarget *display, bool gpuTiming, bool checkErrors, bool copyBlit)
     : display_(display), gpuTiming_(gpuTiming), checkErrors_(checkErrors), copyBlit_(copyBlit), canvas_(new Canvas2D()) {
   names_.resize(1024);
+  for (auto &a : readyFast_) a.store(0, std::memory_order_relaxed);
 }
 Executor::~Executor() { delete canvas_; }
+
+void Executor::markReady(int jsId, int gen) {
+  if (jsId <= 0) return;
+  if (jsId < kReadyFast) {
+    readyFast_[jsId].store(gen, std::memory_order_release);
+  } else {
+    os_unfair_lock_lock(&readyLock_);
+    readyOverflow_[jsId] = gen;
+    os_unfair_lock_unlock(&readyLock_);
+  }
+}
+
+bool Executor::isReady(int jsId, int gen) const {
+  if (jsId <= 0) return true;
+  if (jsId < kReadyFast) return readyFast_[jsId].load(std::memory_order_acquire) >= gen;
+  os_unfair_lock_lock(&readyLock_);
+  auto it = readyOverflow_.find(jsId);
+  bool ok = it != readyOverflow_.end() && it->second >= gen;
+  os_unfair_lock_unlock(&readyLock_);
+  return ok;
+}
 
 void Executor::makeCurrent() {
   if (!context_) {
@@ -223,20 +245,15 @@ static void FlipRows(uint8_t *data, size_t rowBytes, int rows, int images) {
   }
 }
 
-/** Converts tightly packed premultiplied RGBA8 into what a WebGL upload asked for. */
-static bool ConvertRGBA(std::vector<uint8_t> &px, int w, int h, GLenum format, GLenum type, bool premultiplied) {
+/** Converts tightly packed RGBA8 into a non-RGBA8 format/type requested by WebGL. */
+static bool ConvertRGBAFromBytes(const uint8_t *px, int w, int h, GLenum format, GLenum type, std::vector<uint8_t> &out) {
   size_t n = (size_t)w * h;
-  if (!premultiplied) {
-    vImage_Buffer b = { px.data(), (vImagePixelCount)h, (vImagePixelCount)w, (size_t)w * 4 };
-    vImageUnpremultiplyData_RGBA8888(&b, &b, kvImageNoFlags);
-  }
-  if (type == GL_UNSIGNED_BYTE && format == GL_RGBA) return true;
   if (type == GL_UNSIGNED_BYTE) {
     int c = Components(format);
-    std::vector<uint8_t> out(n * c);
+    out.resize(n * c);
     for (size_t i = 0; i < n; i++) {
-      const uint8_t *s = &px[i * 4];
-      uint8_t *d = &out[i * c];
+      const uint8_t *s = px + i * 4;
+      uint8_t *d = out.data() + i * c;
       switch (format) {
         case GL_RGB: d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; break;
         case GL_RG: d[0] = s[0]; d[1] = s[1]; break;
@@ -246,18 +263,16 @@ static bool ConvertRGBA(std::vector<uint8_t> &px, int w, int h, GLenum format, G
         default: return false;
       }
     }
-    px.swap(out);
     return true;
   }
   if ((type == GL_FLOAT || type == GL_HALF_FLOAT) && (format == GL_RGBA || format == GL_RGB)) {
     int c = Components(format);
-    std::vector<uint8_t> out(n * c * (type == GL_FLOAT ? 4 : 2));
+    out.resize(n * c * (type == GL_FLOAT ? 4 : 2));
     for (size_t i = 0; i < n; i++) for (int k = 0; k < c; k++) {
       float v = px[i * 4 + k] / 255.0f;
       if (type == GL_FLOAT) ((float *)out.data())[i * c + k] = v;
       else ((__fp16 *)out.data())[i * c + k] = (__fp16)v;
     }
-    px.swap(out);
     return true;
   }
   return false;
@@ -271,54 +286,95 @@ void Executor::texImage(const int32_t *w) {
   const int32_t *p = w + 14;
   int kind = p[0];
   std::vector<uint8_t> holder;
+  std::shared_ptr<DecodedImage> imgKeep;
   const void *data = nullptr;
   size_t length = 0;
-  bool restoreUnpack = false;
+  bool changedAlign = false, changedRowLen = false, changedSkipPix = false, changedSkipRows = false, changedPbo = false;
 
   if (kind == P_CANVAS || kind == P_IMAGE) {
-    // A canvas or decoded image: copy its pixels tightly packed, then convert.
+    // A canvas or decoded image: zero-copy when premultiplied RGBA8 without flip, otherwise copy
+    // (reversed directly on flipY) into persistent uploadScratch_ and unpremultiply once in place.
     int sw = 0, sh = 0;
+    size_t srcStride = 0;
+    const uint8_t *srcData = nullptr;
     if (kind == P_CANVAS) {
       CanvasBitmap bmp;
       if (!canvas_->bitmap(p[1], &bmp)) { HostLog(1, @"texImage: unknown canvas"); return; }
-      sw = bmp.width; sh = bmp.height;
-      holder.resize((size_t)sw * sh * 4);
-      for (int r = 0; r < sh; r++) memcpy(&holder[(size_t)r * sw * 4], bmp.data + (size_t)r * bmp.stride, (size_t)sw * 4);
+      sw = bmp.width; sh = bmp.height; srcStride = bmp.stride; srcData = bmp.data;
     } else {
-      auto img = gPayloads.image(p[1]);
-      if (!img) { HostLog(1, @"texImage: unknown image"); return; }
-      sw = img->width; sh = img->height;
-      holder = img->pixels;
+      imgKeep = gPayloads.image(p[1]);
+      if (!imgKeep) { HostLog(1, @"texImage: unknown image"); return; }
+      sw = imgKeep->width; sh = imgKeep->height; srcStride = (size_t)sw * 4; srcData = imgKeep->pixels.data();
     }
     width = sw; height = sh; depth = 1;
-    if (!ConvertRGBA(holder, sw, sh, format, type, premultiply_)) {
-      HostLog(1, [NSString stringWithFormat:@"texImage: can't upload an image as format 0x%x type 0x%x", format, type]);
-      return;
+    size_t rgbaRowBytes = (size_t)sw * 4;
+    size_t uploadRowBytes = rgbaRowBytes;
+    if (!flipY_ && premultiply_ && format == GL_RGBA && type == GL_UNSIGNED_BYTE && srcStride == rgbaRowBytes) {
+      data = srcData;
+    } else {
+      size_t totalBytes = rgbaRowBytes * (size_t)sh;
+      if (uploadScratch_.size() < totalBytes) uploadScratch_.resize(totalBytes);
+      uint8_t *dst = uploadScratch_.data();
+      if (sh > 0 && sw > 0) {
+        if (flipY_) {
+          for (int r = 0; r < sh; r++) {
+            memcpy(dst + (size_t)(sh - 1 - r) * rgbaRowBytes, srcData + (size_t)r * srcStride, rgbaRowBytes);
+          }
+        } else if (srcStride == rgbaRowBytes) {
+          memcpy(dst, srcData, totalBytes);
+        } else {
+          for (int r = 0; r < sh; r++) {
+            memcpy(dst + (size_t)r * rgbaRowBytes, srcData + (size_t)r * srcStride, rgbaRowBytes);
+          }
+        }
+        if (!premultiply_) {
+          vImage_Buffer b = { dst, (vImagePixelCount)sh, (vImagePixelCount)sw, rgbaRowBytes };
+          vImageUnpremultiplyData_RGBA8888(&b, &b, kvImageNoFlags);
+        }
+      }
+      if (format == GL_RGBA && type == GL_UNSIGNED_BYTE) {
+        data = dst;
+      } else {
+        if (!ConvertRGBAFromBytes(dst, sw, sh, format, type, holder)) {
+          HostLog(1, [NSString stringWithFormat:@"texImage: can't upload an image as format 0x%x type 0x%x", format, type]);
+          return;
+        }
+        data = holder.data();
+        uploadRowBytes = (size_t)sw * (size_t)BytesPerPixel(format, type);
+      }
     }
-    if (flipY_) FlipRows(holder.data(), holder.size() / sh, sh, 1);
-    data = holder.data();
-    restoreUnpack = true;
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-    glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
-    glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
-    if (boundPixelUnpack_) glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    if (unpackAlignment_ > 1 && (uploadRowBytes % (size_t)unpackAlignment_) != 0) {
+      glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+      changedAlign = true;
+    }
+    if (unpackRowLength_ != 0) { glPixelStorei(GL_UNPACK_ROW_LENGTH, 0); changedRowLen = true; }
+    if (unpackSkipPixels_ != 0) { glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0); changedSkipPix = true; }
+    if (unpackSkipRows_ != 0) { glPixelStorei(GL_UNPACK_SKIP_ROWS, 0); changedSkipRows = true; }
+    if (boundPixelUnpack_) { glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0); changedPbo = true; }
   } else if (kind == P_PBO) {
     data = (const void *)(intptr_t)p[1];
   } else if (kind == P_INLINE || kind == P_BLOCK) {
     data = payload(p, holder, &length);
     bool compressed = variant >= T_COMP2D;
     if (!compressed && (flipY_ || (premultiply_ && format == GL_RGBA && type == GL_UNSIGNED_BYTE))) {
-      if (kind == P_INLINE) { holder.assign((const uint8_t *)data, (const uint8_t *)data + length); data = holder.data(); }
+      uint8_t *mut = nullptr;
+      if (kind == P_INLINE) {
+        if (uploadScratch_.size() < length) uploadScratch_.resize(length);
+        memcpy(uploadScratch_.data(), data, length);
+        mut = uploadScratch_.data();
+        data = mut;
+      } else {
+        mut = holder.data();
+      }
       size_t row = (size_t)(unpackRowLength_ ? unpackRowLength_ : width) * BytesPerPixel(format, type);
       row = (row + unpackAlignment_ - 1) / unpackAlignment_ * unpackAlignment_;
       if (premultiply_ && format == GL_RGBA && type == GL_UNSIGNED_BYTE) {
         for (int r = 0; r < height * depth; r++) {
-          vImage_Buffer b = { holder.data() + row * r, 1, (vImagePixelCount)width, row };
-          if (row * (r + 1) <= holder.size()) vImagePremultiplyData_RGBA8888(&b, &b, kvImageNoFlags);
+          vImage_Buffer b = { mut + row * r, 1, (vImagePixelCount)width, row };
+          if (row * (r + 1) <= length) vImagePremultiplyData_RGBA8888(&b, &b, kvImageNoFlags);
         }
       }
-      if (flipY_ && row * height * depth <= holder.size()) FlipRows(holder.data(), row, height, depth);
+      if (flipY_ && row * height * depth <= length) FlipRows(mut, row, height, depth);
     }
   }
 
@@ -332,13 +388,11 @@ void Executor::texImage(const int32_t *w) {
     case T_COMP3D: glCompressedTexImage3D(target, level, ifmt, width, height, depth, border, (GLsizei)length, data); break;
     case T_COMPSUB3D: glCompressedTexSubImage3D(target, level, x, y, z, width, height, depth, format, (GLsizei)length, data); break;
   }
-  if (restoreUnpack) {
-    glPixelStorei(GL_UNPACK_ALIGNMENT, unpackAlignment_);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, unpackRowLength_);
-    glPixelStorei(GL_UNPACK_SKIP_PIXELS, unpackSkipPixels_);
-    glPixelStorei(GL_UNPACK_SKIP_ROWS, unpackSkipRows_);
-    if (boundPixelUnpack_) glBindBuffer(GL_PIXEL_UNPACK_BUFFER, name(boundPixelUnpack_));
-  }
+  if (changedAlign) glPixelStorei(GL_UNPACK_ALIGNMENT, unpackAlignment_);
+  if (changedRowLen) glPixelStorei(GL_UNPACK_ROW_LENGTH, unpackRowLength_);
+  if (changedSkipPix) glPixelStorei(GL_UNPACK_SKIP_PIXELS, unpackSkipPixels_);
+  if (changedSkipRows) glPixelStorei(GL_UNPACK_SKIP_ROWS, unpackSkipRows_);
+  if (changedPbo) glBindBuffer(GL_PIXEL_UNPACK_BUFFER, name(boundPixelUnpack_));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -549,8 +603,16 @@ void Executor::runGL(int op, const int32_t *w, int words) {
       switch (w[1]) {
         case K_BUFFER: glDeleteBuffers(1, &n); break;
         case K_TEXTURE: glDeleteTextures(1, &n); rgba8Textures_.erase(w[2]); break;
-        case K_PROGRAM: glDeleteProgram(n); break;
-        case K_SHADER: glDeleteShader(n); break;
+        case K_PROGRAM:
+          glDeleteProgram(n);
+          attachedShaders_.erase(w[2]);
+          if (w[2] >= kReadyFast) { os_unfair_lock_lock(&readyLock_); readyOverflow_.erase(w[2]); os_unfair_lock_unlock(&readyLock_); }
+          break;
+        case K_SHADER:
+          glDeleteShader(n);
+          shaderTypes_.erase(w[2]);
+          if (w[2] >= kReadyFast) { os_unfair_lock_lock(&readyLock_); readyOverflow_.erase(w[2]); os_unfair_lock_unlock(&readyLock_); }
+          break;
         case K_VAO: glDeleteVertexArrays(1, &n); break;
         case K_FRAMEBUFFER:
           glDeleteFramebuffers(1, &n);
@@ -608,10 +670,15 @@ void Executor::runGL(int op, const int32_t *w, int words) {
       glShaderSource(name(w[1]), 1, &s, &len);
       break;
     }
-    case OP_COMPILE_SHADER: glCompileShader(name(w[1])); break;
-    case OP_ATTACH_SHADER: glAttachShader(name(w[1]), name(w[2])); break;
-    case OP_DETACH_SHADER: glDetachShader(name(w[1]), name(w[2])); break;
-    case OP_LINK_PROGRAM: glLinkProgram(name(w[1])); break;
+    case OP_COMPILE_SHADER: glCompileShader(name(w[1])); markReady(w[1], words >= 3 ? w[2] : 1); break;
+    case OP_ATTACH_SHADER: attachedShaders_[w[1]].push_back(w[2]); glAttachShader(name(w[1]), name(w[2])); break;
+    case OP_DETACH_SHADER: {
+      auto it = attachedShaders_.find(w[1]);
+      if (it != attachedShaders_.end()) it->second.erase(std::remove(it->second.begin(), it->second.end(), w[2]), it->second.end());
+      glDetachShader(name(w[1]), name(w[2]));
+      break;
+    }
+    case OP_LINK_PROGRAM: glLinkProgram(name(w[1])); markReady(w[1], words >= 3 ? w[2] : 1); break;
     case OP_USE_PROGRAM: glUseProgram(name(w[1])); break;
     case OP_BIND_ATTRIB_LOCATION: {
       std::string s = gPayloads.takeString(w[3]);
@@ -755,14 +822,42 @@ static NSString *JSON(id object) {
   return d ? [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] : @"null";
 }
 
-NSString *Executor::programInfo(GLuint program) {
+NSString *Executor::programInfo(int progId) {
+  GLuint program = name(progId);
   GLint link = 0, validate = 0, shaders = 0, count = 0, maxLen = 0, logLen = 0;
   glGetProgramiv(program, GL_LINK_STATUS, &link);
   glGetProgramiv(program, GL_VALIDATE_STATUS, &validate);
   glGetProgramiv(program, GL_ATTACHED_SHADERS, &shaders);
-  glGetProgramiv(program, GL_INFO_LOG_LENGTH, &logLen);
-  std::string log(std::max(1, logLen), '\0');
-  glGetProgramInfoLog(program, logLen, nullptr, log.data());
+  NSString *progLog = @"";
+  if (!link) {
+    glGetProgramiv(program, GL_INFO_LOG_LENGTH, &logLen);
+    if (logLen > 0) {
+      std::string log(logLen, '\0');
+      glGetProgramInfoLog(program, logLen, nullptr, log.data());
+      progLog = [NSString stringWithUTF8String:log.c_str()] ?: @"";
+    }
+  }
+  NSMutableArray *shaderInfos = [NSMutableArray array];
+  auto sit = attachedShaders_.find(progId);
+  if (sit != attachedShaders_.end()) {
+    for (int sid : sit->second) {
+      GLuint s = name(sid);
+      if (!s) continue;
+      GLint ok = 0;
+      glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+      NSString *slog = @"";
+      if (!link || !ok) {
+        GLint slen = 0;
+        glGetShaderiv(s, GL_INFO_LOG_LENGTH, &slen);
+        if (slen > 0) {
+          std::string sbuf(slen, '\0');
+          glGetShaderInfoLog(s, slen, nullptr, sbuf.data());
+          slog = [NSString stringWithUTF8String:sbuf.c_str()] ?: @"";
+        }
+      }
+      [shaderInfos addObject:@{ @"id": @(sid), @"compiled": @(ok != 0), @"log": slog }];
+    }
+  }
   NSMutableArray *uniforms = [NSMutableArray array], *attribs = [NSMutableArray array], *blocks = [NSMutableArray array];
   if (link) {
     glGetProgramiv(program, GL_ACTIVE_UNIFORM_MAX_LENGTH, &maxLen);
@@ -773,7 +868,18 @@ NSString *Executor::programInfo(GLuint program) {
       glGetActiveUniform(program, i, (GLsizei)nameBuf.size(), &len, &size, &type, nameBuf.data());
       NSString *uname = [NSString stringWithUTF8String:nameBuf.data()];
       GLint loc = glGetUniformLocation(program, nameBuf.data());
-      [uniforms addObject:@{ @"name": uname, @"size": @(size), @"type": @(type), @"loc": @(loc) }];
+      if (size > 1 && loc >= 0) {
+        std::string base(nameBuf.data(), (size_t)len);
+        if (base.size() >= 3 && base.compare(base.size() - 3, 3, "[0]") == 0) base.resize(base.size() - 3);
+        NSMutableArray *elemLocs = [NSMutableArray arrayWithCapacity:(NSUInteger)(size - 1)];
+        for (GLint k = 1; k < size; k++) {
+          std::string elem = base + "[" + std::to_string(k) + "]";
+          [elemLocs addObject:@(glGetUniformLocation(program, elem.c_str()))];
+        }
+        [uniforms addObject:@{ @"name": uname, @"size": @(size), @"type": @(type), @"loc": @(loc), @"elemLocs": elemLocs }];
+      } else {
+        [uniforms addObject:@{ @"name": uname, @"size": @(size), @"type": @(type), @"loc": @(loc) }];
+      }
     }
     glGetProgramiv(program, GL_ACTIVE_ATTRIBUTE_MAX_LENGTH, &maxLen);
     nameBuf.resize(std::max(1, maxLen) + 1);
@@ -794,7 +900,7 @@ NSString *Executor::programInfo(GLuint program) {
   // Browsers report no log for a program that links; Apple's compiler adds warnings that three.js
   // would print for every program.
   return JSON(@{ @"link": @(link != 0), @"validate": @(validate != 0), @"shaders": @(shaders),
-                 @"log": link ? @"" : ([NSString stringWithUTF8String:log.c_str()] ?: @""),
+                 @"log": progLog, @"shaderInfo": shaderInfos,
                  @"uniforms": uniforms, @"attribs": attribs, @"blocks": blocks });
 }
 
@@ -881,12 +987,12 @@ id Executor::query(int kind, const double *a, void *out, size_t outLength) {
       return JSON(@{ @"compiled": @(ok != 0), @"log": [NSString stringWithUTF8String:log.c_str()] ?: @"" });
     }
     case Q_PROGRAM: {
-      GLuint p = name((int)a[0]);
+      int progId = (int)a[0];
       if (a[1] == 1) {  // one uniform location by name
         std::string uname = gPayloads.takeString((int)a[2]);
-        return @(glGetUniformLocation(p, uname.c_str()));
+        return @(glGetUniformLocation(name(progId), uname.c_str()));
       }
-      return programInfo(p);
+      return programInfo(progId);
     }
     case Q_READ_PIXELS: {
       GLsizei w = a[2], h = a[3];

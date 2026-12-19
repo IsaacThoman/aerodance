@@ -13,6 +13,7 @@
 #include <vector>
 
 double NowMs();  // performance.now() time base: ms since launch
+CGColorSpaceRef DeviceRGB();  // shared process-wide sRGB/DeviceRGB color space (do not release)
 void HostLog(int level, NSString *text);
 
 /** A decoded image: premultiplied RGBA8, rows top to bottom. */

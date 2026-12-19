@@ -8,22 +8,30 @@ import { Q, native } from './native.ts';
 
 const N = native;
 const DIRECT = N.mode === 0;
-const views = N.buffers.map((b) => ({ I: new Int32Array(b), F: new Float32Array(b), U8: new Uint8Array(b) }));
-/** The current command buffer, as ints, floats and bytes over the same memory. */
-export let I = views[0].I, F = views[0].F, U8 = views[0].U8;
+const C = GL_CONSTANTS;
+const EXT = {
+  UNMASKED_VENDOR_WEBGL: 0x9245, UNMASKED_RENDERER_WEBGL: 0x9246,
+  TEXTURE_MAX_ANISOTROPY_EXT: 0x84fe, MAX_TEXTURE_MAX_ANISOTROPY_EXT: 0x84ff,
+  COMPLETION_STATUS_KHR: 0x91b1,
+};
+const views = N.buffers.map((b) => ({ I: new Int32Array(b), U32: new Uint32Array(b), F: new Float32Array(b), U8: new Uint8Array(b) }));
+/** The current command buffer, as ints, uints, floats and bytes over the same memory. */
+export let I = views[0].I, U32 = views[0].U32, F = views[0].F, U8 = views[0].U8;
 let n = 0;
+let submitSeq = 0;
 // Headroom so fixed-size commands never straddle the end.
 let cap = I.length - 256;
 /** Payloads bigger than this go through native.block instead of the command buffer. */
-const INLINE_MAX = 64 * 1024;
+const INLINE_MAX = 240 * 1024;
 let commandCount = 0;
 
 /** Submits the buffer so far; at the end of a frame the host also presents. */
 export function submit(endOfFrame: boolean) {
+  submitSeq++;
   const next = N.submit(n, endOfFrame);
   n = 0;
   const v = views[next];
-  I = v.I; F = v.F; U8 = v.U8; cap = I.length - 256;
+  I = v.I; U32 = v.U32; F = v.F; U8 = v.U8; cap = I.length - 256;
 }
 /** Starts a command of `words` words (header included) and returns its index. */
 export function begin(op: number, words: number) {
@@ -49,6 +57,11 @@ export function query(kind: number, a?: number, b?: number, c?: number, d?: numb
 
 type View = ArrayBufferView & { length?: number; BYTES_PER_ELEMENT?: number };
 const bytesOf = (v: ArrayBufferView | ArrayBuffer, offsetElems = 0, lengthElems?: number) => {
+  if (v instanceof Uint8Array) {
+    if (offsetElems === 0 && (!lengthElems || lengthElems === v.byteLength)) return v;
+    const len = lengthElems || v.byteLength - offsetElems;
+    return v.subarray(offsetElems, offsetElems + len);
+  }
   if (v instanceof ArrayBuffer) return new Uint8Array(v, offsetElems, lengthElems ?? v.byteLength - offsetElems);
   const bpe = (v as View).BYTES_PER_ELEMENT ?? 1;
   const total = v.byteLength / bpe;
@@ -99,15 +112,28 @@ class GLObject {
   _deleted = false;
 }
 export class WebGLBuffer extends GLObject {}
-export class WebGLTexture extends GLObject {}
+export class WebGLTexture extends GLObject {
+  _wrapS: number = C.REPEAT;
+  _wrapT: number = C.REPEAT;
+  _wrapR: number = C.REPEAT;
+  _minFilter: number = C.NEAREST_MIPMAP_LINEAR;
+  _magFilter: number = C.LINEAR;
+  _anisotropy = 1;
+  _compareMode: number = C.NONE;
+  _compareFunc: number = C.LEQUAL;
+}
 export class WebGLShader extends GLObject {
   _type = 0;
   _source = '';
   _status: { compiled: boolean; log: string } | null = null;
+  _compileGen = 0;
+  _compileSubmitSeq = -1;
+  _ready = false;
 }
 type ProgramInfo = {
   link: boolean; log: string; validate: boolean;
-  uniforms: { name: string; size: number; type: number; loc: number }[];
+  shaderInfo?: { id: number; compiled: boolean; log: string }[];
+  uniforms: { name: string; size: number; type: number; loc: number; elemLocs?: number[] }[];
   attribs: { name: string; size: number; type: number; loc: number }[];
   blocks: { name: string; index: number }[];
   shaders: number;
@@ -116,6 +142,9 @@ export class WebGLProgram extends GLObject {
   _info: ProgramInfo | null = null;
   _locations: Map<string, WebGLUniformLocation | null> | null = null;
   _shaders: WebGLShader[] = [];
+  _linkGen = 0;
+  _linkSubmitSeq = -1;
+  _ready = false;
 }
 export class WebGLVertexArrayObject extends GLObject {}
 export class WebGLFramebuffer extends GLObject {}
@@ -144,9 +173,15 @@ function create<T extends GLObject>(o: T, kind: number, arg = 0) {
   end();
   return o;
 }
-function destroy(o: GLObject | null | undefined, kind: number) {
+function destroy(ctx: WebGL2RenderingContext, o: GLObject | null | undefined, kind: number) {
   if (!o || o._deleted) return;
   o._deleted = true;
+  if (kind === KIND.buffer) {
+    if (ctx._arrayBuffer === o) ctx._arrayBuffer = null;
+  } else if (kind === KIND.texture) {
+    const bt = ctx._boundTex;
+    for (let i = 0; i < bt.length; i++) if (bt[i] === o) bt[i] = null;
+  }
   const p = begin(OP.DELETE, 3);
   I[p + 1] = kind; I[p + 2] = o._id;
   end();
@@ -206,12 +241,6 @@ type GLInfo = {
 let glInfo: GLInfo | null = null;
 const info = () => (glInfo ??= JSON.parse(query(Q.glInfo) as string) as GLInfo);
 
-const C = GL_CONSTANTS;
-const EXT = {
-  UNMASKED_VENDOR_WEBGL: 0x9245, UNMASKED_RENDERER_WEBGL: 0x9246,
-  TEXTURE_MAX_ANISOTROPY_EXT: 0x84fe, MAX_TEXTURE_MAX_ANISOTROPY_EXT: 0x84ff,
-  COMPLETION_STATUS_KHR: 0x91b1,
-};
 // Parameters whose values are arrays in WebGL.
 const INT_ARRAY_PARAMS = new Set<number>([C.VIEWPORT, C.SCISSOR_BOX, C.MAX_VIEWPORT_DIMS]);
 const FLOAT_ARRAY_PARAMS = new Set<number>([C.ALIASED_LINE_WIDTH_RANGE, C.ALIASED_POINT_SIZE_RANGE, C.DEPTH_RANGE, C.COLOR_CLEAR_VALUE, C.BLEND_COLOR]);
@@ -231,6 +260,9 @@ export class WebGL2RenderingContext {
   _error = 0;
   _flipY = false;
   _premultiply = false;
+  _activeUnit = 0;
+  _boundTex: (WebGLTexture | null)[] = new Array<WebGLTexture | null>(32 * 4).fill(null);
+  _arrayBuffer: WebGLBuffer | null = null;
   drawingBufferColorSpace = 'srgb';
   unpackColorSpace = 'srgb';
 
@@ -319,7 +351,11 @@ export class WebGL2RenderingContext {
   flush() { submit(false); }
 
   // State
-  activeTexture(texture: number) { if (n + 2 > cap) submit(false); I[n] = H_ACTIVE_TEX; I[n + 1] = texture; n += 2; if (DIRECT) submit(false); }
+  activeTexture(texture: number) {
+    const unit = texture - C.TEXTURE0;
+    if (unit >= 0 && unit < 32) this._activeUnit = unit;
+    if (n + 2 > cap) submit(false); I[n] = H_ACTIVE_TEX; I[n + 1] = texture; n += 2; if (DIRECT) submit(false);
+  }
   blendColor(r: number, g: number, b: number, a: number) { const p = begin(OP.BLEND_COLOR, 5); F[p + 1] = r; F[p + 2] = g; F[p + 3] = b; F[p + 4] = a; end(); }
   blendEquation(mode: number) { const p = begin(OP.BLEND_EQUATION, 2); I[p + 1] = mode; end(); }
   blendEquationSeparate(rgb: number, alpha: number) { const p = begin(OP.BLEND_EQUATION_SEPARATE, 3); I[p + 1] = rgb; I[p + 2] = alpha; end(); }
@@ -366,15 +402,15 @@ export class WebGL2RenderingContext {
   createSampler() { return create(new WebGLSampler(), KIND.sampler); }
   createQuery() { return create(new WebGLQuery(), KIND.query); }
   createTransformFeedback() { return new WebGLTransformFeedback(); }
-  deleteBuffer(o: WebGLBuffer | null) { destroy(o, KIND.buffer); }
-  deleteTexture(o: WebGLTexture | null) { destroy(o, KIND.texture); }
-  deleteProgram(o: WebGLProgram | null) { destroy(o, KIND.program); }
-  deleteShader(o: WebGLShader | null) { destroy(o, KIND.shader); }
-  deleteVertexArray(o: WebGLVertexArrayObject | null) { destroy(o, KIND.vertexArray); }
-  deleteFramebuffer(o: WebGLFramebuffer | null) { destroy(o, KIND.framebuffer); }
-  deleteRenderbuffer(o: WebGLRenderbuffer | null) { destroy(o, KIND.renderbuffer); }
-  deleteSampler(o: WebGLSampler | null) { destroy(o, KIND.sampler); }
-  deleteQuery(o: WebGLQuery | null) { destroy(o, KIND.query); }
+  deleteBuffer(o: WebGLBuffer | null) { destroy(this, o, KIND.buffer); }
+  deleteTexture(o: WebGLTexture | null) { destroy(this, o, KIND.texture); }
+  deleteProgram(o: WebGLProgram | null) { destroy(this, o, KIND.program); }
+  deleteShader(o: WebGLShader | null) { destroy(this, o, KIND.shader); }
+  deleteVertexArray(o: WebGLVertexArrayObject | null) { destroy(this, o, KIND.vertexArray); }
+  deleteFramebuffer(o: WebGLFramebuffer | null) { destroy(this, o, KIND.framebuffer); }
+  deleteRenderbuffer(o: WebGLRenderbuffer | null) { destroy(this, o, KIND.renderbuffer); }
+  deleteSampler(o: WebGLSampler | null) { destroy(this, o, KIND.sampler); }
+  deleteQuery(o: WebGLQuery | null) { destroy(this, o, KIND.query); }
   deleteTransformFeedback() {}
   deleteSync() {}
   isBuffer(o: unknown) { return o instanceof WebGLBuffer && !o._deleted; }
@@ -385,7 +421,14 @@ export class WebGL2RenderingContext {
   isRenderbuffer(o: unknown) { return o instanceof WebGLRenderbuffer && !o._deleted; }
   isVertexArray(o: unknown) { return o instanceof WebGLVertexArrayObject && !o._deleted; }
 
-  bindBuffer(target: number, b: WebGLBuffer | null) { if (n + 3 > cap) submit(false); I[n] = H_BIND_BUF; I[n + 1] = target; I[n + 2] = b === null ? 0 : b._id; n += 3; if (DIRECT) submit(false); }
+  bindBuffer(target: number, b: WebGLBuffer | null) {
+    const buf = b ?? null;
+    if (target === C.ARRAY_BUFFER) {
+      if (this._arrayBuffer === buf) return;
+      this._arrayBuffer = buf;
+    }
+    if (n + 3 > cap) submit(false); I[n] = H_BIND_BUF; I[n + 1] = target; I[n + 2] = buf === null ? 0 : buf._id; n += 3; if (DIRECT) submit(false);
+  }
   bindBufferBase(target: number, index: number, b: WebGLBuffer | null) { const p = begin(OP.BIND_BUFFER_BASE, 4); I[p + 1] = target; I[p + 2] = index; I[p + 3] = id(b); end(); }
   bindBufferRange(target: number, index: number, b: WebGLBuffer | null, offset: number, size: number) {
     const p = begin(OP.BIND_BUFFER_RANGE, 6); I[p + 1] = target; I[p + 2] = index; I[p + 3] = id(b); I[p + 4] = offset; I[p + 5] = size; end();
@@ -393,7 +436,11 @@ export class WebGL2RenderingContext {
   bindFramebuffer(target: number, fb: WebGLFramebuffer | null) { const p = begin(OP.BIND_FRAMEBUFFER, 3); I[p + 1] = target; I[p + 2] = id(fb); end(); }
   bindRenderbuffer(target: number, rb: WebGLRenderbuffer | null) { const p = begin(OP.BIND_RENDERBUFFER, 3); I[p + 1] = target; I[p + 2] = id(rb); end(); }
   bindSampler(unit: number, s: WebGLSampler | null) { const p = begin(OP.BIND_SAMPLER, 3); I[p + 1] = unit; I[p + 2] = id(s); end(); }
-  bindTexture(target: number, t: WebGLTexture | null) { if (n + 3 > cap) submit(false); I[n] = H_BIND_TEX; I[n + 1] = target; I[n + 2] = t === null ? 0 : t._id; n += 3; if (DIRECT) submit(false); }
+  bindTexture(target: number, t: WebGLTexture | null) {
+    const slot = target === C.TEXTURE_2D ? 0 : target === C.TEXTURE_CUBE_MAP ? 1 : target === C.TEXTURE_3D ? 2 : target === C.TEXTURE_2D_ARRAY ? 3 : -1;
+    if (slot >= 0) this._boundTex[(this._activeUnit << 2) | slot] = t ?? null;
+    if (n + 3 > cap) submit(false); I[n] = H_BIND_TEX; I[n + 1] = target; I[n + 2] = t === null ? 0 : t._id; n += 3; if (DIRECT) submit(false);
+  }
   bindVertexArray(v: WebGLVertexArrayObject | null) { if (n + 2 > cap) submit(false); I[n] = H_BIND_VAO; I[n + 1] = v === null ? 0 : v._id; n += 2; if (DIRECT) submit(false); }
   bindTransformFeedback() {}
 
@@ -427,11 +474,21 @@ export class WebGL2RenderingContext {
     const p = begin(OP.SHADER_SOURCE, 3); I[p + 1] = s._id; I[p + 2] = N.str(source); end();
   }
   getShaderSource(s: WebGLShader) { return s._source; }
-  compileShader(s: WebGLShader) { s._status = null; const p = begin(OP.COMPILE_SHADER, 2); I[p + 1] = s._id; end(); }
+  compileShader(s: WebGLShader) {
+    s._status = null; s._ready = false; s._compileGen++;
+    const p = begin(OP.COMPILE_SHADER, 3); I[p + 1] = s._id; I[p + 2] = s._compileGen;
+    s._compileSubmitSeq = submitSeq;
+    end();
+  }
   attachShader(prog: WebGLProgram, s: WebGLShader) { prog._shaders.push(s); const p = begin(OP.ATTACH_SHADER, 3); I[p + 1] = prog._id; I[p + 2] = s._id; end(); }
   detachShader(prog: WebGLProgram, s: WebGLShader) { prog._shaders = prog._shaders.filter((x) => x !== s); const p = begin(OP.DETACH_SHADER, 3); I[p + 1] = prog._id; I[p + 2] = s._id; end(); }
   getAttachedShaders(prog: WebGLProgram) { return [...prog._shaders]; }
-  linkProgram(prog: WebGLProgram) { prog._info = null; prog._locations = null; const p = begin(OP.LINK_PROGRAM, 2); I[p + 1] = prog._id; end(); }
+  linkProgram(prog: WebGLProgram) {
+    prog._info = null; prog._locations = null; prog._ready = false; prog._linkGen++;
+    const p = begin(OP.LINK_PROGRAM, 3); I[p + 1] = prog._id; I[p + 2] = prog._linkGen;
+    prog._linkSubmitSeq = submitSeq;
+    end();
+  }
   validateProgram() {}
   useProgram(prog: WebGLProgram | null) { if (n + 2 > cap) submit(false); I[n] = H_USE; I[n + 1] = prog === null ? 0 : prog._id; n += 2; if (DIRECT) submit(false); }
   bindAttribLocation(prog: WebGLProgram, index: number, name: string) { const p = begin(OP.BIND_ATTRIB_LOCATION, 4); I[p + 1] = prog._id; I[p + 2] = index; I[p + 3] = N.str(name); end(); }
@@ -443,15 +500,44 @@ export class WebGL2RenderingContext {
   getShaderParameter(s: WebGLShader, pname: number) {
     if (pname === C.SHADER_TYPE) return s._type;
     if (pname === C.DELETE_STATUS) return s._deleted;
-    if (pname === EXT.COMPLETION_STATUS_KHR) return true;
+    if (pname === EXT.COMPLETION_STATUS_KHR) {
+      if (N.mode !== 2 || !s || s._deleted || s._compileGen === 0 || s._ready) return true;
+      if (s._compileSubmitSeq === submitSeq && n > 0) submit(false);
+      const ready = N.query(Q.completionStatus, s._id, s._compileGen) as boolean;
+      if (ready) s._ready = true;
+      return ready;
+    }
     return this._shaderStatus(s).compiled;
   }
   getShaderInfoLog(s: WebGLShader) { return this._shaderStatus(s).log; }
   _programInfo(prog: WebGLProgram) {
-    return (prog._info ??= JSON.parse(query(Q.programInfo, prog._id) as string) as ProgramInfo);
+    if (prog._info) return prog._info;
+    const pinfo = JSON.parse(query(Q.programInfo, prog._id) as string) as ProgramInfo;
+    prog._info = pinfo;
+    prog._ready = true;
+    if (pinfo.shaderInfo) {
+      const attached = prog._shaders;
+      for (let i = 0; i < pinfo.shaderInfo.length; i++) {
+        const si = pinfo.shaderInfo[i];
+        for (let j = 0; j < attached.length; j++) {
+          if (attached[j]._id === si.id) {
+            attached[j]._status = { compiled: si.compiled, log: si.log };
+            attached[j]._ready = true;
+            break;
+          }
+        }
+      }
+    }
+    return pinfo;
   }
   getProgramParameter(prog: WebGLProgram, pname: number) {
-    if (pname === EXT.COMPLETION_STATUS_KHR) return true;
+    if (pname === EXT.COMPLETION_STATUS_KHR) {
+      if (N.mode !== 2 || !prog || prog._deleted || prog._linkGen === 0 || prog._ready) return true;
+      if (prog._linkSubmitSeq === submitSeq && n > 0) submit(false);
+      const ready = N.query(Q.completionStatus, prog._id, prog._linkGen) as boolean;
+      if (ready) prog._ready = true;
+      return ready;
+    }
     if (pname === C.DELETE_STATUS) return prog._deleted;
     const i = this._programInfo(prog);
     switch (pname) {
@@ -478,20 +564,24 @@ export class WebGL2RenderingContext {
   getUniformLocation(prog: WebGLProgram, name: string) {
     const i = this._programInfo(prog);
     if (!prog._locations) {
-      prog._locations = new Map();
-      for (const u of i.uniforms) {
-        const loc = new WebGLUniformLocation(u.loc);
-        prog._locations.set(u.name, loc);
-        if (u.name.endsWith('[0]')) prog._locations.set(u.name.slice(0, -3), loc);
+      const locs = new Map<string, WebGLUniformLocation | null>();
+      for (let idx = 0; idx < i.uniforms.length; idx++) {
+        const u = i.uniforms[idx];
+        const loc = u.loc >= 0 ? new WebGLUniformLocation(u.loc) : null;
+        locs.set(u.name, loc);
+        const base = u.name.endsWith('[0]') ? u.name.slice(0, -3) : u.name;
+        if (base !== u.name) locs.set(base, loc);
+        else if (u.size > 1) locs.set(`${base}[0]`, loc);
+        if (u.elemLocs) {
+          for (let k = 0; k < u.elemLocs.length; k++) {
+            const el = u.elemLocs[k];
+            if (el >= 0) locs.set(`${base}[${k + 1}]`, new WebGLUniformLocation(el));
+          }
+        }
       }
+      prog._locations = locs;
     }
-    const known = prog._locations.get(name);
-    if (known !== undefined) return known;
-    // Array elements and struct members that aren't listed by name.
-    const loc = query(Q.programInfo, prog._id, 1, N.str(name)) as number;
-    const result = loc >= 0 ? new WebGLUniformLocation(loc) : null;
-    prog._locations.set(name, result);
-    return result;
+    return prog._locations.get(name) ?? null;
   }
   getAttribLocation(prog: WebGLProgram, name: string) {
     const a = this._programInfo(prog).attribs.find((x) => x.name === name);
@@ -526,12 +616,13 @@ export class WebGL2RenderingContext {
     if (k > 3) I[p + 5] = w;
     end();
   }
-  _uv(op: number, l: WebGLUniformLocation | null, comps: number, v: ArrayLike<number>, srcOffset = 0, srcLength = 0, ints = false) {
+  _uv(op: number, l: WebGLUniformLocation | null, comps: number, v: ArrayLike<number>, srcOffset = 0, srcLength = 0) {
     if (l === null) return;
     const len = srcLength || v.length - srcOffset;
     const p = begin(op, 4 + len); I[p + 1] = l._loc; I[p + 2] = comps; I[p + 3] = len;
-    const dst = ints ? I : F;
-    if (srcOffset === 0 && len === v.length && ArrayBuffer.isView(v)) dst.set(v as Float32Array, p + 4);
+    const dst = op === OP.UNIFORM_FV ? F : op === OP.UNIFORM_IV ? I : U32;
+    if (srcOffset === 0 && len === v.length) dst.set(v, p + 4);
+    else if (ArrayBuffer.isView(v)) dst.set((v as Float32Array).subarray(srcOffset, srcOffset + len), p + 4);
     else for (let i = 0; i < len; i++) dst[p + 4 + i] = v[srcOffset + i];
     end();
   }
@@ -539,14 +630,14 @@ export class WebGL2RenderingContext {
   uniform2fv(l: WebGLUniformLocation | null, v: ArrayLike<number>, o?: number, k?: number) { this._uv(OP.UNIFORM_FV, l, 2, v, o, k); }
   uniform3fv(l: WebGLUniformLocation | null, v: ArrayLike<number>, o?: number, k?: number) { this._uv(OP.UNIFORM_FV, l, 3, v, o, k); }
   uniform4fv(l: WebGLUniformLocation | null, v: ArrayLike<number>, o?: number, k?: number) { this._uv(OP.UNIFORM_FV, l, 4, v, o, k); }
-  uniform1iv(l: WebGLUniformLocation | null, v: ArrayLike<number>, o?: number, k?: number) { this._uv(OP.UNIFORM_IV, l, 1, v, o, k, true); }
-  uniform2iv(l: WebGLUniformLocation | null, v: ArrayLike<number>, o?: number, k?: number) { this._uv(OP.UNIFORM_IV, l, 2, v, o, k, true); }
-  uniform3iv(l: WebGLUniformLocation | null, v: ArrayLike<number>, o?: number, k?: number) { this._uv(OP.UNIFORM_IV, l, 3, v, o, k, true); }
-  uniform4iv(l: WebGLUniformLocation | null, v: ArrayLike<number>, o?: number, k?: number) { this._uv(OP.UNIFORM_IV, l, 4, v, o, k, true); }
-  uniform1uiv(l: WebGLUniformLocation | null, v: ArrayLike<number>, o?: number, k?: number) { this._uv(OP.UNIFORM_UIV, l, 1, v, o, k, true); }
-  uniform2uiv(l: WebGLUniformLocation | null, v: ArrayLike<number>, o?: number, k?: number) { this._uv(OP.UNIFORM_UIV, l, 2, v, o, k, true); }
-  uniform3uiv(l: WebGLUniformLocation | null, v: ArrayLike<number>, o?: number, k?: number) { this._uv(OP.UNIFORM_UIV, l, 3, v, o, k, true); }
-  uniform4uiv(l: WebGLUniformLocation | null, v: ArrayLike<number>, o?: number, k?: number) { this._uv(OP.UNIFORM_UIV, l, 4, v, o, k, true); }
+  uniform1iv(l: WebGLUniformLocation | null, v: ArrayLike<number>, o?: number, k?: number) { this._uv(OP.UNIFORM_IV, l, 1, v, o, k); }
+  uniform2iv(l: WebGLUniformLocation | null, v: ArrayLike<number>, o?: number, k?: number) { this._uv(OP.UNIFORM_IV, l, 2, v, o, k); }
+  uniform3iv(l: WebGLUniformLocation | null, v: ArrayLike<number>, o?: number, k?: number) { this._uv(OP.UNIFORM_IV, l, 3, v, o, k); }
+  uniform4iv(l: WebGLUniformLocation | null, v: ArrayLike<number>, o?: number, k?: number) { this._uv(OP.UNIFORM_IV, l, 4, v, o, k); }
+  uniform1uiv(l: WebGLUniformLocation | null, v: ArrayLike<number>, o?: number, k?: number) { this._uv(OP.UNIFORM_UIV, l, 1, v, o, k); }
+  uniform2uiv(l: WebGLUniformLocation | null, v: ArrayLike<number>, o?: number, k?: number) { this._uv(OP.UNIFORM_UIV, l, 2, v, o, k); }
+  uniform3uiv(l: WebGLUniformLocation | null, v: ArrayLike<number>, o?: number, k?: number) { this._uv(OP.UNIFORM_UIV, l, 3, v, o, k); }
+  uniform4uiv(l: WebGLUniformLocation | null, v: ArrayLike<number>, o?: number, k?: number) { this._uv(OP.UNIFORM_UIV, l, 4, v, o, k); }
   uniformMatrix4fv(l: WebGLUniformLocation | null, transpose: boolean, v: Float32Array | number[], srcOffset?: number, srcLength?: number) {
     if (l === null) return;
     if (v.length === 16 && !transpose && srcOffset === undefined) {
@@ -580,7 +671,9 @@ export class WebGL2RenderingContext {
     const len = srcLength || v.length - srcOffset;
     const p = begin(OP.UNIFORM_MATRIX_FV, 6 + len);
     I[p + 1] = l._loc; I[p + 2] = cols; I[p + 3] = rows; I[p + 4] = +transpose; I[p + 5] = len;
-    for (let i = 0; i < len; i++) F[p + 6 + i] = v[srcOffset + i];
+    if (srcOffset === 0 && len === v.length) F.set(v, p + 6);
+    else if (ArrayBuffer.isView(v)) F.set((v as Float32Array).subarray(srcOffset, srcOffset + len), p + 6);
+    else for (let i = 0; i < len; i++) F[p + 6 + i] = v[srcOffset + i];
     end();
   }
 
@@ -617,8 +710,31 @@ export class WebGL2RenderingContext {
   drawBuffers(buffers: number[]) { const p = begin(OP.DRAW_BUFFERS, 2 + buffers.length); I[p + 1] = buffers.length; for (let i = 0; i < buffers.length; i++) I[p + 2 + i] = buffers[i]; end(); }
 
   // Textures
-  texParameteri(target: number, pname: number, param: number) { const p = begin(OP.TEX_PARAMETERI, 4); I[p + 1] = target; I[p + 2] = pname; I[p + 3] = param; end(); }
-  texParameterf(target: number, pname: number, param: number) { const p = begin(OP.TEX_PARAMETERF, 4); I[p + 1] = target; I[p + 2] = pname; F[p + 3] = param; end(); }
+  _texParamSkip(target: number, pname: number, param: number): boolean {
+    const slot = target === C.TEXTURE_2D ? 0 : target === C.TEXTURE_CUBE_MAP ? 1 : target === C.TEXTURE_3D ? 2 : target === C.TEXTURE_2D_ARRAY ? 3 : -1;
+    if (slot < 0) return false;
+    const tex = this._boundTex[(this._activeUnit << 2) | slot];
+    if (!tex) return false;
+    switch (pname) {
+      case C.TEXTURE_WRAP_S: if (tex._wrapS === param) return true; tex._wrapS = param; return false;
+      case C.TEXTURE_WRAP_T: if (tex._wrapT === param) return true; tex._wrapT = param; return false;
+      case C.TEXTURE_WRAP_R: if (tex._wrapR === param) return true; tex._wrapR = param; return false;
+      case C.TEXTURE_MIN_FILTER: if (tex._minFilter === param) return true; tex._minFilter = param; return false;
+      case C.TEXTURE_MAG_FILTER: if (tex._magFilter === param) return true; tex._magFilter = param; return false;
+      case EXT.TEXTURE_MAX_ANISOTROPY_EXT: if (tex._anisotropy === param) return true; tex._anisotropy = param; return false;
+      case C.TEXTURE_COMPARE_MODE: if (tex._compareMode === param) return true; tex._compareMode = param; return false;
+      case C.TEXTURE_COMPARE_FUNC: if (tex._compareFunc === param) return true; tex._compareFunc = param; return false;
+    }
+    return false;
+  }
+  texParameteri(target: number, pname: number, param: number) {
+    if (this._texParamSkip(target, pname, param)) return;
+    const p = begin(OP.TEX_PARAMETERI, 4); I[p + 1] = target; I[p + 2] = pname; I[p + 3] = param; end();
+  }
+  texParameterf(target: number, pname: number, param: number) {
+    if (this._texParamSkip(target, pname, param)) return;
+    const p = begin(OP.TEX_PARAMETERF, 4); I[p + 1] = target; I[p + 2] = pname; F[p + 3] = param; end();
+  }
   samplerParameteri(s: WebGLSampler, pname: number, param: number) { const p = begin(OP.SAMPLER_PARAMETERI, 4); I[p + 1] = s._id; I[p + 2] = pname; I[p + 3] = param; end(); }
   samplerParameterf(s: WebGLSampler, pname: number, param: number) { const p = begin(OP.SAMPLER_PARAMETERF, 4); I[p + 1] = s._id; I[p + 2] = pname; F[p + 3] = param; end(); }
   getTexParameter(target: number, pname: number) { return query(Q.texParameter, target, pname); }
@@ -631,15 +747,15 @@ export class WebGL2RenderingContext {
   }
   texImage2D(target: number, level: number, internalformat: number, a: number, b: number, c: unknown, format?: number, type?: number, src?: unknown, srcOffset?: number) {
     // (target, level, internalformat, format, type, source)
-    if (arguments.length === 6) return texUpload(TEX.image2D, target, level, internalformat, 0, 0, 0, -1, -1, 1, 0, a, b, c);
+    if (format === undefined) return texUpload(TEX.image2D, target, level, internalformat, 0, 0, 0, -1, -1, 1, 0, a, b, c);
     // (target, level, internalformat, width, height, border, format, type, data | source | offset, srcOffset)
-    texUpload(TEX.image2D, target, level, internalformat, 0, 0, 0, a, b, 1, c as number, format ?? 0, type ?? 0, src, srcOffset);
+    texUpload(TEX.image2D, target, level, internalformat, 0, 0, 0, a, b, 1, c as number, format, type ?? 0, src, srcOffset);
   }
   texSubImage2D(target: number, level: number, x: number, y: number, a: number, b: number, c: unknown, d?: number, src?: unknown, srcOffset?: number) {
     // (target, level, x, y, format, type, source)
-    if (arguments.length === 7) return texUpload(TEX.subImage2D, target, level, 0, x, y, 0, -1, -1, 1, 0, a, b, c);
+    if (d === undefined) return texUpload(TEX.subImage2D, target, level, 0, x, y, 0, -1, -1, 1, 0, a, b, c);
     // (target, level, x, y, width, height, format, type, data | source | offset, srcOffset)
-    texUpload(TEX.subImage2D, target, level, 0, x, y, 0, a, b, 1, 0, c as number, d ?? 0, src, srcOffset);
+    texUpload(TEX.subImage2D, target, level, 0, x, y, 0, a, b, 1, 0, c as number, d, src, srcOffset);
   }
   texImage3D(target: number, level: number, internalformat: number, w: number, h: number, d: number, border: number, format: number, type: number, src: unknown, srcOffset?: number) {
     texUpload(TEX.image3D, target, level, internalformat, 0, 0, 0, w, h, d, border, format, type, src, srcOffset);
@@ -744,6 +860,7 @@ const EXTENSIONS: Record<string, (gl: string[]) => object | null> = {
   EXT_color_buffer_half_float: (gl) => (has(gl, 'GL_EXT_color_buffer_half_float', 'GL_EXT_color_buffer_float') ? { RGBA16F_EXT: 0x881a, RGB16F_EXT: 0x881b, FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE_EXT: 0x8211, UNSIGNED_NORMALIZED_EXT: 0x8c17 } : null),
   OES_texture_float_linear: (gl) => (has(gl, 'GL_OES_texture_float_linear') ? {} : null),
   EXT_texture_filter_anisotropic: (gl) => (has(gl, 'GL_EXT_texture_filter_anisotropic') ? { TEXTURE_MAX_ANISOTROPY_EXT: EXT.TEXTURE_MAX_ANISOTROPY_EXT, MAX_TEXTURE_MAX_ANISOTROPY_EXT: EXT.MAX_TEXTURE_MAX_ANISOTROPY_EXT } : null),
+  KHR_parallel_shader_compile: () => ({ COMPLETION_STATUS_KHR: EXT.COMPLETION_STATUS_KHR }),
   WEBGL_debug_renderer_info: () => ({ UNMASKED_VENDOR_WEBGL: EXT.UNMASKED_VENDOR_WEBGL, UNMASKED_RENDERER_WEBGL: EXT.UNMASKED_RENDERER_WEBGL }),
   WEBGL_lose_context: () => ({ loseContext() {}, restoreContext() {} }),
   WEBGL_compressed_texture_etc: () => ({

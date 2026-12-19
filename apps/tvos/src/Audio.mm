@@ -4,6 +4,7 @@
 #import "Audio.h"
 #import "JSHost.h"
 #import <AVFAudio/AVFAudio.h>
+#include <atomic>
 #include <cmath>
 #include <os/lock.h>
 #include <mach/mach_time.h>
@@ -22,10 +23,10 @@ struct ABuffer {
 };
 struct Event { int type; double value, time, tc; };
 struct Param {
-  double intrinsic = 1;
+  double intrinsic = 1, intrinsicTime = 0;
   std::vector<Event> events;
   double valueAt(double t) const {
-    double v = intrinsic, vt = 0;
+    double v = intrinsic, vt = intrinsicTime;
     for (size_t i = 0; i < events.size(); i++) {
       const Event &e = events[i];
       if (e.time > t) {
@@ -41,6 +42,51 @@ struct Param {
     }
     return v;
   }
+  /** Advance intrinsic through completed past events (<= t0) without allocating; clears events
+   *  once everything is in the past and any active E_TARGET has converged within 1e-5. */
+  void prune(double t0) {
+    if (events.empty()) return;
+    size_t n = events.size();
+    size_t firstFuture = 0;
+    while (firstFuture < n && events[firstFuture].time <= t0) firstFuture++;
+    if (firstFuture == 0) return;
+    double v = intrinsic;
+    for (size_t j = 0; j + 1 < firstFuture; j++) {
+      const Event &e = events[j];
+      if (e.type == E_TARGET) {
+        double until = events[j + 1].time;
+        v = e.value + (v - e.value) * exp(-(until - e.time) / std::max(1e-9, e.tc));
+      } else {
+        v = e.value;
+      }
+    }
+    const Event &last = events[firstFuture - 1];
+    if (firstFuture == n) {
+      if (last.type == E_TARGET) {
+        double cur = last.value + (v - last.value) * exp(-(t0 - last.time) / std::max(1e-9, last.tc));
+        if (std::abs(cur - last.value) <= 1e-5) {
+          intrinsic = last.value;
+          intrinsicTime = last.time;
+          events.clear();
+        } else {
+          intrinsic = v;
+          if (firstFuture > 1) {
+            intrinsicTime = events[firstFuture - 2].time;
+            events[0] = last;
+            events.resize(1);
+          }
+        }
+      } else {
+        intrinsic = last.value;
+        intrinsicTime = last.time;
+        events.clear();
+      }
+    } else if (firstFuture > 1) {
+      intrinsic = v;
+      intrinsicTime = events[firstFuture - 2].time;
+      events.erase(events.begin(), events.begin() + (ptrdiff_t)(firstFuture - 1));
+    }
+  }
 };
 struct Node {
   int type = N_GAIN;
@@ -53,48 +99,65 @@ struct Node {
   uint64_t block = 0;
 };
 
+static constexpr size_t kScratchReserve = 4096;
+Node MakeNode(int type) {
+  Node n;
+  n.type = type;
+  n.L.reserve(kScratchReserve);
+  n.R.reserve(kScratchReserve);
+  if (type == N_SOURCE) { n.params[0].intrinsic = 1; n.params[1].intrinsic = 0; }
+  return n;
+}
+
 os_unfair_lock gLock = OS_UNFAIR_LOCK_INIT;
 std::unordered_map<int, Node> gNodes;
 std::unordered_map<int, std::weak_ptr<ABuffer>> gBuffers;
+std::vector<std::shared_ptr<ABuffer>> gRetiredBuffers;
+std::vector<int> gEndedIds;
 int gNextBuffer = 1;
 double gRate = 48000;
 int64_t gFrames = 0;
 uint64_t gBlock = 0;
 bool gRunning = true;
-double gStampContext = 0, gStampPerf = 0, gLatency = 0;
+double gStampContext = 0, gStampPerf = 0;
+std::atomic<double> gLatency{0};
 AVAudioEngine *gEngine;
 AVAudioSourceNode *gSourceNode;
 dispatch_queue_t gEvents;
 
 double HostMs(uint64_t host) {
-  static mach_timebase_info_data_t tb;
-  if (!tb.denom) mach_timebase_info(&tb);
+  static double scale;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+    scale = (double)tb.numer / ((double)tb.denom * 1e6);
+  });
   // NowMs() is mach time since launch; convert host ticks the same way.
-  double nowTicks = (double)mach_absolute_time();
-  return NowMs() - (nowTicks - (double)host) * tb.numer / tb.denom / 1e6;
+  return NowMs() - (double)(int64_t)(mach_absolute_time() - host) * scale;
 }
 
-void Render(int id, int n, double t0, std::vector<int> &ended);
-void Mix(Node &node, int n, double t0, std::vector<int> &ended) {
+void Render(int id, int n, double t0);
+void Mix(Node &node, int n, double t0) {
   for (int in : node.inputs) {
     auto it = gNodes.find(in);
     if (it == gNodes.end()) continue;
-    Render(in, n, t0, ended);
+    Render(in, n, t0);
     Node &src = it->second;
     for (int i = 0; i < n; i++) { node.L[i] += src.L[i]; node.R[i] += src.R[i]; }
   }
 }
 
-void Render(int id, int n, double t0, std::vector<int> &ended) {
+void Render(int id, int n, double t0) {
   Node &node = gNodes[id];
   if (node.block == gBlock) return;
   node.block = gBlock;
   node.L.assign(n, 0); node.R.assign(n, 0);
   const double dt = 1 / gRate;
   switch (node.type) {
-    case N_DESTINATION: case N_COMPRESSOR: Mix(node, n, t0, ended); break;
+    case N_DESTINATION: case N_COMPRESSOR: Mix(node, n, t0); break;
     case N_GAIN: {
-      Mix(node, n, t0, ended);
+      Mix(node, n, t0);
       const Param &g = node.params[0];
       if (g.events.empty()) { float k = g.intrinsic; for (int i = 0; i < n; i++) { node.L[i] *= k; node.R[i] *= k; } }
       else for (int i = 0; i < n; i++) { float k = g.valueAt(t0 + i * dt); node.L[i] *= k; node.R[i] *= k; }
@@ -123,7 +186,10 @@ void Render(int id, int n, double t0, std::vector<int> &ended) {
         node.pos += step;
         node.played += step;
       }
-      if (node.done) { ended.push_back(id); node.buffer.reset(); }
+      if (node.done) {
+        gEndedIds.push_back(id);
+        if (node.buffer) gRetiredBuffers.push_back(std::move(node.buffer));
+      }
       break;
     }
   }
@@ -131,7 +197,7 @@ void Render(int id, int n, double t0, std::vector<int> &ended) {
 
 /** Sources that weren't rendered this block (disconnected, or not reaching the destination)
  *  still end when their time is up, so they let go of their buffers and fire 'ended'. */
-void Retire(double t, std::vector<int> &ended) {
+void Retire(double t) {
   for (auto &[id, n] : gNodes) {
     if (n.type != N_SOURCE || !n.started || n.done || n.block == gBlock) continue;
     bool over = n.stopAt >= 0 && t >= n.stopAt;
@@ -141,13 +207,16 @@ void Retire(double t, std::vector<int> &ended) {
       over = t >= n.when + length;
     }
     if (!n.buffer) over = true;
-    if (over) { n.done = true; n.buffer.reset(); ended.push_back(id); }
+    if (over) {
+      n.done = true;
+      if (n.buffer) gRetiredBuffers.push_back(std::move(n.buffer));
+      gEndedIds.push_back(id);
+    }
   }
 }
 
 OSStatus RenderBlock(BOOL *silence, const AudioTimeStamp *ts, AVAudioFrameCount frames, AudioBufferList *out) {
   float *L = (float *)out->mBuffers[0].mData, *R = out->mNumberBuffers > 1 ? (float *)out->mBuffers[1].mData : nullptr;
-  std::vector<int> ended;
   os_unfair_lock_lock(&gLock);
   if (!gRunning || !gNodes.count(0)) {
     os_unfair_lock_unlock(&gLock);
@@ -157,13 +226,19 @@ OSStatus RenderBlock(BOOL *silence, const AudioTimeStamp *ts, AVAudioFrameCount 
     return noErr;
   }
   double t0 = gFrames / gRate;
+  for (auto &[id, node] : gNodes) {
+    for (Param &p : node.params) p.prune(t0);
+  }
   // getOutputTimestamp: the context time being heard at a host time, as browsers report it. t0
   // reaches the speakers gLatency after this render's host time, so at that host time the
   // speakers play t0 - gLatency (songPlayer.ts's audibleTime then adds no latency of its own).
-  if (ts->mFlags & kAudioTimeStampHostTimeValid) { gStampContext = t0 - gLatency; gStampPerf = HostMs(ts->mHostTime); }
+  if (ts->mFlags & kAudioTimeStampHostTimeValid) {
+    gStampContext = t0 - gLatency.load(std::memory_order_relaxed);
+    gStampPerf = HostMs(ts->mHostTime);
+  }
   gBlock++;
-  Render(0, (int)frames, t0, ended);
-  Retire(t0 + frames / gRate, ended);
+  Render(0, (int)frames, t0);
+  Retire(t0 + frames / gRate);
   Node &dest = gNodes[0];
   for (AVAudioFrameCount i = 0; i < frames; i++) {
     // The mixer's limiter stands in for the compressor: hard clip at full scale.
@@ -171,15 +246,27 @@ OSStatus RenderBlock(BOOL *silence, const AudioTimeStamp *ts, AVAudioFrameCount 
     if (R) R[i] = std::clamp(dest.R[i], -1.f, 1.f);
   }
   gFrames += frames;
+  bool needDrain = !gRetiredBuffers.empty() || !gEndedIds.empty();
   os_unfair_lock_unlock(&gLock);
-  if (!ended.empty()) {
+  if (needDrain) {
     dispatch_async(gEvents, ^{
-      [CurrentHost() perform:^(JSGlobalContextRef ctx) {
-        for (int id : ended) {
-          JSValueRef arg = JSValueMakeNumber(ctx, id);
-          [CurrentHost() callHost:"audioEnded" args:&arg count:1];
-        }
-      }];
+      std::vector<std::shared_ptr<ABuffer>> drop;
+      drop.reserve(64);
+      std::vector<int> ended;
+      ended.reserve(64);
+      os_unfair_lock_lock(&gLock);
+      drop.swap(gRetiredBuffers);
+      ended.swap(gEndedIds);
+      os_unfair_lock_unlock(&gLock);
+      drop.clear();
+      if (!ended.empty()) {
+        [CurrentHost() perform:^(JSGlobalContextRef ctx) {
+          for (int id : ended) {
+            JSValueRef arg = JSValueMakeNumber(ctx, id);
+            [CurrentHost() callHost:"audioEnded" args:&arg count:1];
+          }
+        }];
+      }
     });
   }
   return noErr;
@@ -224,9 +311,10 @@ void SetCategory() {
 void Restart(NSString *why) {
   AVAudioSession *session = AVAudioSession.sharedInstance;
   [session setActive:YES error:nil];
-  gLatency = session.outputLatency + session.IOBufferDuration;
+  double latency = session.outputLatency + session.IOBufferDuration;
+  gLatency.store(latency, std::memory_order_relaxed);
   BuildEngine();
-  HostLog(0, [NSString stringWithFormat:@"audio restarted after %@ (output latency %.0f ms, running %d)", why, gLatency * 1000, gEngine.isRunning]);
+  HostLog(0, [NSString stringWithFormat:@"audio restarted after %@ (output latency %.0f ms, running %d)", why, latency * 1000, gEngine.isRunning]);
 }
 
 void Start() {
@@ -236,9 +324,13 @@ void Start() {
   SetCategory();
   [session setActive:YES error:nil];
   gRate = session.sampleRate > 0 ? session.sampleRate : 48000;
-  gLatency = session.outputLatency + session.IOBufferDuration;
+  double latency = session.outputLatency + session.IOBufferDuration;
+  gLatency.store(latency, std::memory_order_relaxed);
+  Node dest = MakeNode(N_DESTINATION);
   os_unfair_lock_lock(&gLock);
-  gNodes[0].type = N_DESTINATION;
+  gRetiredBuffers.reserve(64);
+  gEndedIds.reserve(64);
+  gNodes[0] = std::move(dest);
   os_unfair_lock_unlock(&gLock);
   BuildEngine();
   NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
@@ -258,12 +350,23 @@ void Start() {
     dispatch_async(gEvents, ^{ SetCategory(); Restart(@"a media services reset"); });
   }];
   [center addObserverForName:AVAudioSessionRouteChangeNotification object:session queue:nil usingBlock:^(NSNotification *) {
-    dispatch_async(gEvents, ^{ if (!gEngine.isRunning) Restart(@"a route change"); else gLatency = AVAudioSession.sharedInstance.outputLatency + AVAudioSession.sharedInstance.IOBufferDuration; });
+    dispatch_async(gEvents, ^{
+      if (!gEngine.isRunning) Restart(@"a route change");
+      else gLatency.store(AVAudioSession.sharedInstance.outputLatency + AVAudioSession.sharedInstance.IOBufferDuration, std::memory_order_relaxed);
+    });
   }];
-  HostLog(0, [NSString stringWithFormat:@"audio %.0f Hz, output latency %.0f ms", gRate, gLatency * 1000]);
+  HostLog(0, [NSString stringWithFormat:@"audio %.0f Hz, output latency %.0f ms", gRate, latency * 1000]);
 }
 
-void FreeChannel(void *, void *context) { delete (std::shared_ptr<ABuffer> *)context; }
+void FreeChannel(void *, void *context) {
+  delete (std::shared_ptr<ABuffer> *)context;
+  os_unfair_lock_lock(&gLock);
+  for (auto it = gBuffers.begin(); it != gBuffers.end(); ) {
+    if (it->second.expired()) it = gBuffers.erase(it);
+    else ++it;
+  }
+  os_unfair_lock_unlock(&gLock);
+}
 
 /** [id, channel ArrayBuffers...]: the JavaScript arrays share the mixer's memory. */
 JSObjectRef BufferArrays(JSContextRef ctx, const std::shared_ptr<ABuffer> &b, int id, bool withId) {
@@ -335,11 +438,18 @@ JSValueRef AudioNative(JSContextRef ctx, size_t argc, const JSValueRef argv[]) {
   switch (cmd) {
     case C_INIT: Start(); return JSValueMakeNumber(ctx, gRate);
     case C_TIME: { os_unfair_lock_lock(&gLock); double t = gFrames / gRate; os_unfair_lock_unlock(&gLock); return JSValueMakeNumber(ctx, t); }
-    case C_LATENCY: return JSValueMakeNumber(ctx, gLatency);
+    case C_LATENCY: return JSValueMakeNumber(ctx, gLatency.load(std::memory_order_relaxed));
     case C_TIMESTAMP: {
+      double sc, sp;
       os_unfair_lock_lock(&gLock);
-      JSValueRef v[] = { JSValueMakeNumber(ctx, gStampContext), JSValueMakeNumber(ctx, gStampPerf) };
+      sc = gStampContext; sp = gStampPerf;
       os_unfair_lock_unlock(&gLock);
+      if (argc > 1) {
+        size_t len = 0;
+        double *out = (double *)JSBytesOf(ctx, argv[1], &len);
+        if (out && len >= 2 * sizeof(double)) { out[0] = sc; out[1] = sp; return JSValueMakeUndefined(ctx); }
+      }
+      JSValueRef v[] = { JSValueMakeNumber(ctx, sc), JSValueMakeNumber(ctx, sp) };
       return JSObjectMakeArray(ctx, 2, v, nullptr);
     }
     case C_SUSPEND: os_unfair_lock_lock(&gLock); gRunning = false; os_unfair_lock_unlock(&gLock); break;
@@ -374,13 +484,17 @@ JSValueRef AudioNative(JSContextRef ctx, size_t argc, const JSValueRef argv[]) {
   }
   // Graph edits.
   int stoppedNow = 0;
+  Node createdNode;
+  if (cmd == C_CREATE) createdNode = MakeNode((int)a(1));
+  std::shared_ptr<ABuffer> droppedBuffer;
+  Node droppedNode;
   os_unfair_lock_lock(&gLock);
   switch (cmd) {
     case C_CREATE: {
-      Node &n = gNodes[(int)a(0)];
-      n = Node();
-      n.type = (int)a(1);
-      if (n.type == N_SOURCE) { n.params[0].intrinsic = 1; n.params[1].intrinsic = 0; }
+      int id = (int)a(0);
+      auto it = gNodes.find(id);
+      if (it != gNodes.end()) droppedNode = std::move(it->second);
+      gNodes[id] = std::move(createdNode);
       break;
     }
     case C_CONNECT: gNodes[(int)a(1)].inputs.push_back((int)a(0)); break;
@@ -396,7 +510,7 @@ JSValueRef AudioNative(JSContextRef ctx, size_t argc, const JSValueRef argv[]) {
       Param &p = it->second.params[index];
       int type = (int)a(2);
       double value = a(3), time = a(4), tc = a(5);
-      if (type == E_VALUE) { p.intrinsic = value; p.events.clear(); }
+      if (type == E_VALUE) { p.intrinsic = value; p.intrinsicTime = 0; p.events.clear(); }
       else if (type == E_CANCEL) p.events.erase(std::remove_if(p.events.begin(), p.events.end(), [&](const Event &e) { return e.time >= time; }), p.events.end());
       else {
         auto pos = std::upper_bound(p.events.begin(), p.events.end(), time, [](double t, const Event &e) { return t < e.time; });
@@ -407,6 +521,7 @@ JSValueRef AudioNative(JSContextRef ctx, size_t argc, const JSValueRef argv[]) {
     case C_START: {
       Node &n = gNodes[(int)a(0)];
       auto it = gBuffers.find((int)a(1));
+      droppedBuffer = std::move(n.buffer);
       n.buffer = it == gBuffers.end() ? nullptr : it->second.lock();
       n.when = a(2); n.offset = std::max(0.0, a(3)); n.duration = a(4, -1); n.loop = a(5) != 0;
       n.started = true; n.playing = false; n.done = false; n.played = 0;
@@ -420,14 +535,15 @@ JSValueRef AudioNative(JSContextRef ctx, size_t argc, const JSValueRef argv[]) {
       if (n.stopAt <= now && !n.done) {
         // Stopped now: let go of the song at once (a stopped source may never be pulled again).
         n.done = true;
-        n.buffer.reset();
+        droppedBuffer = std::move(n.buffer);
         stoppedNow = id;
       }
       break;
     }
     case C_RELEASE: {
       int id = (int)a(0);
-      gNodes.erase(id);
+      auto it = gNodes.find(id);
+      if (it != gNodes.end()) { droppedNode = std::move(it->second); gNodes.erase(it); }
       for (auto &[k, n] : gNodes) n.inputs.erase(std::remove(n.inputs.begin(), n.inputs.end(), id), n.inputs.end());
       break;
     }

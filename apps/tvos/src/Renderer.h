@@ -20,6 +20,8 @@ class Renderer {
   int submit(int words, bool endOfFrame);
   /** Runs fn on the executor's thread after everything submitted so far, and waits. */
   void sync(const std::function<void(Executor &)> &fn);
+  /** Non-blocking KHR_parallel_shader_compile completion check (safe from JS thread). */
+  bool isReady(int jsId, int gen) const { return executor_.isReady(jsId, gen); }
   /** Frames submitted and not yet presented (mode 2). */
   int framesInFlight() const { return inFlight_.load(); }
   /** Milliseconds the JavaScript thread has waited for free buffers. */

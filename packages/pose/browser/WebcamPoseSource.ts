@@ -10,6 +10,8 @@ import type { CaptureInput, PlayerCount } from '../choreography.ts';
 import type { PoseDelegate, PoseWorkerRequest, PoseWorkerResponse } from './pose.worker.ts';
 import type { PreviewPicture } from './preview.ts';
 
+declare const __TVOS__: boolean | undefined;
+
 type InitializeRequest = Extract<PoseWorkerRequest, { type: 'initialize' }>;
 /**
  * The worker settings WebcamPoseSource.connect asks for with this many players (see connect):
