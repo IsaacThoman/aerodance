@@ -1,7 +1,7 @@
 // Builds the JavaScriptCore + OpenGL ES Apple TV app (apps/tvos/) and runs it on a paired
 // Apple TV or a tvOS simulator. See apps/tvos/README.md.
-import { spawnSync } from 'node:child_process';
-import { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { CANVAS_OPS, GL_OPS, OP } from '../apps/tvos/runtime/ops.ts';
 import { archive, ARCHIVE_USAGE, archiveOptions, checkSite, copyInter, DEFAULT_BUNDLE_ID, DEFAULT_TEAM_ID, root, SITE } from './apple.ts';
@@ -115,13 +115,37 @@ function writeBrandAssets() {
 const SPLASH = 'splash1-logo.png';
 const SPLASH_SET = 'Launch Image';
 
+function runAsync(command: string, args: string[], cwd = root, env: NodeJS.ProcessEnv = process.env) {
+  return new Promise<void>((resolve, reject) => {
+    const child = spawn(command, args, { cwd, env, stdio: 'inherit' });
+    child.on('error', reject);
+    child.on('close', (status) => {
+      if (status === 0) resolve();
+      else reject(Error(`${command} ${args.slice(0, 3).join(' ')} failed (exit ${status})`));
+    });
+  });
+}
+
+const bin = (name: string) => {
+  const local = path.join(root, 'node_modules/.bin', name);
+  return existsSync(local) ? local : name;
+};
+
 /** The launch image set in src/generated/Assets.xcassets (after writeBrandAssets clears the catalog). */
 function writeSplash() {
   const set = path.join(appDir, 'src/generated/Assets.xcassets', `${SPLASH_SET}.imageset`);
+  const cacheDir = path.join(root, '.cache/tvos-splash');
+  const srcPath = path.join(root, 'assets', SPLASH);
+  const srcMtime = statSync(srcPath).mtimeMs;
   mkdirSync(set, { recursive: true });
+  mkdirSync(cacheDir, { recursive: true });
   const images = [{ scale: '1x', width: 1920, height: 1080 }, { scale: '2x', width: 3840, height: 2160 }].map(({ scale, width, height }) => {
     const filename = `splash@${scale}.png`;
-    run('sips', ['--resampleHeightWidth', String(height), String(width), path.join(root, 'assets', SPLASH), '--out', path.join(set, filename)], root);
+    const cached = path.join(cacheDir, filename);
+    if (!existsSync(cached) || statSync(cached).mtimeMs < srcMtime) {
+      run('sips', ['--resampleHeightWidth', String(height), String(width), srcPath, '--out', cached], root);
+    }
+    cpSync(cached, path.join(set, filename));
     return { idiom: 'tv', filename, scale };
   });
   writeFileSync(path.join(set, 'Contents.json'), JSON.stringify({ images, info: { author: 'xcode', version: 1 } }, null, 2));
@@ -138,14 +162,6 @@ async function copyFonts() {
   cpSync(path.join(root, 'node_modules/@fontsource/tiny5/files/tiny5-latin-400-normal.woff'), path.join(out, 'Tiny5__400.woff'));
 }
 
-/** The Aero world benchmark (apps/tvos/bench/) into apps/tvos/bench/dist/. */
-function buildBench() {
-  const out = path.join(root, 'apps/tvos/bench/dist');
-  rmSync(out, { recursive: true, force: true });
-  run('npx', ['rolldown', './apps/tvos/bench/aeroBench.ts', '--format', 'iife', '--minify', '--file', 'apps/tvos/bench/dist/aero-bench.js']);
-  cpSync(path.join(root, 'apps/tvos/bench/aero-bench.html'), path.join(out, 'aero-bench.html'));
-}
-
 /** Bundles www/ and generates the Xcode project; returns xcodebuild's environment. */
 async function prepare(game: boolean, release: boolean, site: string, ghost: boolean) {
   checkSite(site);
@@ -153,18 +169,25 @@ async function prepare(game: boolean, release: boolean, site: string, ghost: boo
   writeBrandAssets();
   writeSplash();
   rmSync(www, { recursive: true, force: true });
-  mkdirSync(www, { recursive: true });
-  run('npx', ['rolldown', './apps/tvos/runtime/index.ts', '--format', 'iife', '--minify', '--file', 'apps/tvos/www/runtime.js']);
-  buildBench();
-  cpSync(path.join(root, 'apps/tvos/bench/dist'), path.join(www, 'bench'), { recursive: true });
-  run('npx', ['rolldown', './apps/tvos/bench/bridgeBench.ts', '--format', 'iife', '--minify', '--file', 'apps/tvos/www/bench/bridge.js']);
-  run('npx', ['rolldown', './apps/tvos/bench/canvasTest.ts', '--format', 'iife', '--minify', '--file', 'apps/tvos/www/bench/canvas-test.js']);
-  run('npx', ['rolldown', './apps/tvos/bench/copyTest.ts', '--format', 'iife', '--minify', '--file', 'apps/tvos/www/bench/copy-test.js']);
-  if (game) {
-    run('npx', ['vite', 'build', '--config', 'apps/tvos/vite.config.ts']);
-    cpSync(path.join(appDir, 'dist'), path.join(www), { recursive: true });
-  }
-  await copyFonts();
+  mkdirSync(path.join(www, 'bench'), { recursive: true });
+  const benchDist = path.join(root, 'apps/tvos/bench/dist');
+  rmSync(benchDist, { recursive: true, force: true });
+  mkdirSync(benchDist, { recursive: true });
+  const rolldown = bin('rolldown');
+  const vite = bin('vite');
+  const bundles = [
+    runAsync(rolldown, ['./apps/tvos/runtime/index.ts', '--format', 'iife', '--minify', '--file', 'apps/tvos/www/runtime.js']),
+    runAsync(rolldown, ['./apps/tvos/bench/aeroBench.ts', '--format', 'iife', '--minify', '--file', 'apps/tvos/bench/dist/aero-bench.js']),
+    runAsync(rolldown, ['./apps/tvos/bench/bridgeBench.ts', '--format', 'iife', '--minify', '--file', 'apps/tvos/www/bench/bridge.js']),
+    runAsync(rolldown, ['./apps/tvos/bench/canvasTest.ts', '--format', 'iife', '--minify', '--file', 'apps/tvos/www/bench/canvas-test.js']),
+    runAsync(rolldown, ['./apps/tvos/bench/copyTest.ts', '--format', 'iife', '--minify', '--file', 'apps/tvos/www/bench/copy-test.js']),
+    ...(game ? [runAsync(vite, ['build', '--config', 'apps/tvos/vite.config.ts'])] : []),
+    copyFonts(),
+  ];
+  await Promise.all(bundles);
+  cpSync(path.join(root, 'apps/tvos/bench/aero-bench.html'), path.join(benchDist, 'aero-bench.html'));
+  cpSync(benchDist, path.join(www, 'bench'), { recursive: true });
+  if (game) cpSync(path.join(appDir, 'dist'), path.join(www), { recursive: true });
   writeFileSync(path.join(www, 'config.json'), JSON.stringify(game
     ? { script: 'game.js', url: `http://aerodance.local/${ghost ? '?input=ghost' : ''}`, site, fit: 'fill', pixelated: true }
     : { script: 'bench/aero-bench.js', url: 'http://aerodance.local/bench/aero-bench.html', fit: 'contain' }));

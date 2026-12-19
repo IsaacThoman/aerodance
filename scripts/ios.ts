@@ -5,7 +5,7 @@ import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, wri
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { archive, ARCHIVE_USAGE, archiveOptions, checkSite, copyInter, DEFAULT_BUNDLE_ID, DEFAULT_TEAM_ID, INTER_WEIGHTS, root, SITE } from './apple.ts';
+import { archive, ARCHIVE_USAGE, archiveOptions, checkSite, DEFAULT_BUNDLE_ID, DEFAULT_TEAM_ID, root, SITE } from './apple.ts';
 
 const appDir = path.join(root, 'apps/ios');
 const www = path.join(appDir, 'www');
@@ -122,22 +122,6 @@ function lanAddress() {
   throw Error('This Mac has no local network address for the phone to report to');
 }
 
-// The bundled game loads Inter from Google Fonts; the app serves its own copy so it looks the same
-// offline.
-const GOOGLE_FONTS = /\s*<link rel="preconnect" href="https:\/\/fonts\.googleapis\.com" \/>\s*<link rel="preconnect" href="https:\/\/fonts\.gstatic\.com" crossorigin \/>\s*<link href="https:\/\/fonts\.googleapis\.com\/css2\?family=Inter[^"]*" rel="stylesheet" \/>/;
-async function bundleFonts() {
-  await copyInter(path.join(www, 'fonts'));
-  writeFileSync(path.join(www, 'fonts/inter.css'), INTER_WEIGHTS.map((weight) =>
-    `@font-face { font-family: 'Inter'; font-style: normal; font-weight: ${weight}; font-display: swap; src: url('/fonts/Inter__${weight}.ttf') format('truetype'); }\n`).join(''));
-  const pages = readdirSync(www, { recursive: true, encoding: 'utf8' }).filter((f) => f.endsWith('.html') && !f.startsWith('bench'));
-  for (const page of pages) {
-    const file = path.join(www, page);
-    const html = readFileSync(file, 'utf8');
-    if (!GOOGLE_FONTS.test(html)) throw Error(`${page} no longer loads Inter from Google Fonts as scripts/ios.ts expects; update bundleFonts()`);
-    writeFileSync(file, html.replace(GOOGLE_FONTS, '\n    <link rel="stylesheet" href="/fonts/inter.css" />'));
-  }
-}
-
 function dropUnusedPoseModels() {
   const models = readdirSync(www, { recursive: true, encoding: 'utf8' }).filter((f) => /pose_landmarker_\w+\.task$/.test(f));
   if (!models.some((f) => f.endsWith('pose_landmarker_lite.task'))) throw Error('The web build has no pose_landmarker_lite.task; update dropUnusedPoseModels()');
@@ -156,7 +140,6 @@ async function prepareApp({ release, site, skipWebBuild }: BuildOptions) {
   // Also prune retired assets when packaging an older build with --skip-web-build.
   cpSync(path.join(root, 'dist'), www, { recursive: true });
   dropUnusedPoseModels();
-  await bundleFonts();
   writeFileSync(path.join(www, 'app.json'), JSON.stringify({ site }));
   const bench = path.join(root, 'apps/tvos/bench/dist');
   if (!release && existsSync(bench)) cpSync(bench, path.join(www, 'bench'), { recursive: true });

@@ -7,7 +7,7 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
 COPY apps/site apps/site
-RUN npm run site:build
+RUN npm run site:build && node -e 'import("node:fs").then(async fs=>{const z=await import("node:zlib"),p=await import("node:path");const walk=d=>{for(const e of fs.readdirSync(d,{withFileTypes:true})){const f=p.join(d,e.name);if(e.isDirectory())walk(f);else if(/\.(js|css|html|svg)$/.test(e.name)&&fs.statSync(f).size>=1024)fs.writeFileSync(f+".gz",z.gzipSync(fs.readFileSync(f),{level:9}));}};walk("apps/site/dist");})'
 
 FROM docker.io/nginxinc/nginx-unprivileged:stable-alpine AS runtime
 COPY apps/site/nginx.conf /etc/nginx/conf.d/default.conf
