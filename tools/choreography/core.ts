@@ -996,7 +996,16 @@ export function reviewTimeline(data: CompiledChoreography): ReviewReport {
       edited = 0,
       gapStart: number | null = null,
       unreviewedGap = 0;
-    const excludes = data.tracks[id].unscorableIntervals;
+    const mergedExcludes: Interval[] = [];
+    for (const x of [...data.tracks[id].unscorableIntervals].sort((a, b) => a.startMs - b.startMs)) {
+      const prev = mergedExcludes[mergedExcludes.length - 1];
+      if (prev && x.startMs <= prev.endMs + COVER_TOLERANCE_MS) {
+        if (x.endMs > prev.endMs) prev.endMs = x.endMs;
+      } else {
+        mergedExcludes.push({ startMs: x.startMs, endMs: x.endMs });
+      }
+    }
+    let exIdx = 0;
     for (let i = 0; i < data.samples.length - 1; i++) {
       const s = data.samples[i],
         dt = data.samples[i + 1].songTimeMs - s.songTimeMs,
@@ -1005,8 +1014,13 @@ export function reviewTimeline(data: CompiledChoreography): ReviewReport {
       if (!pose) {
         missing += dt;
         if (gapStart === null) gapStart = s.songTimeMs;
-        if (!intervalsCover(excludes, s.songTimeMs, s.songTimeMs + dt))
-          unreviewedGap += dt;
+        while (exIdx < mergedExcludes.length && mergedExcludes[exIdx].endMs < s.songTimeMs) exIdx++;
+        const covered =
+          dt <= COVER_TOLERANCE_MS ||
+          (exIdx < mergedExcludes.length &&
+            mergedExcludes[exIdx].startMs <= s.songTimeMs + COVER_TOLERANCE_MS &&
+            mergedExcludes[exIdx].endMs + COVER_TOLERANCE_MS >= s.songTimeMs + dt);
+        if (!covered) unreviewedGap += dt;
       } else {
         if (
           gapStart !== null &&
@@ -1084,7 +1098,28 @@ export function trackDataIds(project: Project): string[] {
     ),
   ];
 }
+const validatedTracks = new WeakSet<TrackData>();
+function assertTrackCalibration(c: unknown, input: FrameSize): asserts c is TrackCalibration {
+  assert(isObject(c) && c.profileVersion === 2 && c.cameraScaleMode === 'body-relative' &&
+    c.inputWidth === input.width && c.inputHeight === input.height &&
+    finite(c.torsoLength) && c.torsoLength > 0 && finite(c.bodyTorsoLength) && c.bodyTorsoLength > 0 &&
+    finite(c.floorY) && point3(c.baseHip), 'Invalid track calibration');
+}
+const storedCalibration = (c: TrackCalibration): TrackCalibration => ({
+  inputWidth: c.inputWidth,
+  inputHeight: c.inputHeight,
+  torsoLength: Math.fround(c.torsoLength),
+  baseHip: { x: Math.fround(c.baseHip.x), y: Math.fround(c.baseHip.y), z: Math.fround(c.baseHip.z) },
+  floorY: Math.fround(c.floorY),
+  profileVersion: c.profileVersion,
+  ...(c.cameraScaleMode === 'body-relative' ? { cameraScaleMode: 'body-relative' as const } : {}),
+  ...(c.bodyTorsoLength !== undefined ? { bodyTorsoLength: Math.fround(c.bodyTorsoLength) } : {}),
+});
 export function assertTrackData(data: unknown): asserts data is TrackData {
+  if (isObject(data) && validatedTracks.has(data as unknown as TrackData)) {
+    if (data.calibration !== undefined) assertTrackCalibration(data.calibration, (data as unknown as TrackData).input);
+    return;
+  }
   assert(
     isObject(data) &&
       data.schema === "aerodance.track" &&
@@ -1100,13 +1135,7 @@ export function assertTrackData(data: unknown): asserts data is TrackData {
     offsetMs: 0,
     timeScale: 1,
   });
-  if (data.calibration !== undefined) {
-    const c = data.calibration;
-    assert(isObject(c) && c.profileVersion === 2 && c.cameraScaleMode === 'body-relative' &&
-      c.inputWidth === take.input.width && c.inputHeight === take.input.height &&
-      finite(c.torsoLength) && c.torsoLength > 0 && finite(c.bodyTorsoLength) && c.bodyTorsoLength > 0 &&
-      finite(c.floorY) && point3(c.baseHip), 'Invalid track calibration');
-  }
+  if (data.calibration !== undefined) assertTrackCalibration(data.calibration, take.input);
   const player = data.playerId;
   for (const sample of take.samples) {
     assert(
@@ -1149,6 +1178,7 @@ export function assertTrackData(data: unknown): asserts data is TrackData {
       ),
     "Invalid track exclusions",
   );
+  validatedTracks.add(data as unknown as TrackData);
 }
 export function validateTrackData(data: unknown): TrackData {
   assertTrackData(data);
@@ -1296,10 +1326,24 @@ export function recalibrateTrack(project: ProjectV3, assets: StudioAssets, playe
   const track = project.tracks[playerId];
   assert(track.dataId, 'Track has no poses');
   const data = trackAsset(assets, track.dataId);
-  const pose = sampleSnapshot(compileProject(project, assets).samples, timeMs).poses.find(p => p.playerId === playerId);
+  assertTrackData(data);
+  const pose = rawSample(project, assets, timeMs).poses.find(p => p.playerId === playerId);
   assert(pose && reliableBodyPose(pose), 'Choose a frame with shoulders, hips and ankles clearly visible');
-  const calibration = calibratePoses([pose], data.input, { adaptiveDistance: true });
-  const snapshot = trackSnapshot(playerId, data.input, data.samples, data.sources, data.exclusions, calibration);
+  const calibration = storedCalibration(calibratePoses([pose], data.input, { adaptiveDistance: true }));
+  assertTrackCalibration(calibration, data.input);
+  const snapshot: TrackData = {
+    schema: "aerodance.track",
+    schemaVersion: 1,
+    dataId: crypto.randomUUID(),
+    playerId,
+    input: copy(data.input),
+    samples: data.samples,
+    sources: copy(data.sources),
+    exclusions: copy(data.exclusions),
+    calibration,
+  };
+  if (data.playerId === playerId) validatedTracks.add(snapshot);
+  else assertTrackData(snapshot);
   assets.set(snapshot.dataId, snapshot);
   const tracks = copy(project.tracks);
   tracks[playerId].dataId = snapshot.dataId;
@@ -1450,49 +1494,58 @@ export function missingIntervalsFromTimeline(data: CompiledChoreography, playerI
 }
 export function interpolateTrack(project: ProjectV3, assets: StudioAssets, playerId: number): { project: ProjectV3; filled: number } {
   assert(isTrackOf(project, playerId), "Interpolate one of the song's dancers' tracks");
-  const gaps = missingIntervals(project, assets, playerId);
-  assert(gaps.length, "No bounded missing intervals to interpolate");
+  assert(project.playableEndMs > project.playableStartMs, "Import a recording or audio first");
   const data = compileProject(project, assets, { fullTimeline: true });
-  for (const gap of gaps) {
-    const left = rawSample(project, assets, gap.startMs).poses.find(
-      (p) => p.playerId === playerId,
-    );
-    const right = rawSample(project, assets, gap.endMs).poses.find(
-      (p) => p.playerId === playerId,
-    );
-    assert(left && right, "No bounded missing intervals to interpolate");
-    for (const s of data.samples) {
-      if (
-        s.songTimeMs <= gap.startMs ||
-        s.songTimeMs >= gap.endMs ||
-        s.poses.some((p) => p.playerId === playerId)
-      )
-        continue;
-      const alpha = (s.songTimeMs - gap.startMs) / (gap.endMs - gap.startMs);
-      s.poses.push({
-        playerId,
-        landmarks: left.landmarks.map((j, i) => ({
-          x: j.x + (right.landmarks[i].x - j.x) * alpha,
-          y: j.y + (right.landmarks[i].y - j.y) * alpha,
-          z: j.z + (right.landmarks[i].z - j.z) * alpha,
-          confidence: null,
-        })),
-      });
-      s.quality.push({
-        playerId,
-        landmarkOrigins: Array<LandmarkOrigin>(33).fill("gap-repaired"),
-        scoreEligible: Array<boolean>(33).fill(false),
-        reviewed: false,
-      });
-      s.poses.sort((a, b) => a.playerId - b.playerId);
-      s.quality.sort((a, b) => a.playerId - b.playerId);
+  const { playableStartMs, playableEndMs } = project;
+  let leftIdx = -1;
+  let leftPose: Pose | undefined;
+  let missing = false;
+  let filled = 0;
+  for (let i = 0; i < data.samples.length; i++) {
+    const s = data.samples[i];
+    if (s.songTimeMs < playableStartMs) continue;
+    if (s.songTimeMs > playableEndMs) break;
+    const pose = s.poses.find((p) => p.playerId === playerId);
+    if (pose) {
+      if (missing && leftPose !== undefined) {
+        const startMs = data.samples[leftIdx].songTimeMs,
+          span = s.songTimeMs - startMs;
+        for (let k = leftIdx + 1; k < i; k++) {
+          const mid = data.samples[k],
+            alpha = (mid.songTimeMs - startMs) / span;
+          mid.poses.push({
+            playerId,
+            landmarks: leftPose.landmarks.map((j, l) => ({
+              x: j.x + (pose.landmarks[l].x - j.x) * alpha,
+              y: j.y + (pose.landmarks[l].y - j.y) * alpha,
+              z: j.z + (pose.landmarks[l].z - j.z) * alpha,
+              confidence: null,
+            })),
+          });
+          mid.quality.push({
+            playerId,
+            landmarkOrigins: Array<LandmarkOrigin>(33).fill("gap-repaired"),
+            scoreEligible: Array<boolean>(33).fill(false),
+            reviewed: false,
+          });
+          mid.poses.sort((a, b) => a.playerId - b.playerId);
+          mid.quality.sort((a, b) => a.playerId - b.playerId);
+        }
+        filled++;
+      }
+      leftIdx = i;
+      leftPose = pose;
+      missing = false;
+    } else {
+      missing = true;
     }
   }
+  assert(filled > 0, "No bounded missing intervals to interpolate");
   return {
     project: storeEditedTracks(project, assets, data, [playerId], {
       type: "interpolate",
       playerId,
     }),
-    filled: gaps.length,
+    filled,
   };
 }

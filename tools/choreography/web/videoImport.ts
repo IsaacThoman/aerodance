@@ -340,6 +340,32 @@ export class VideoImporter {
       timestampMs: mediaTimeMs, ...(crop && regionId !== null ? { regionId } : {}) }, 'result', worker);
   }
   async detectDancers(mediaTimeMs: number, calibration = false, source: DecodedFrame['source'] = this.video): Promise<DetectedLandmark[][]> {
+    if (this.captureMode === 'both' && !calibration) {
+      const width = this.video.videoWidth, height = this.video.videoHeight;
+      for (const id of [0, 1])
+        if (!this.regionCrops.has(id)) this.regionCrops.set(id, fixedVideoCrop(this.calibrationPoses, id, width, height));
+      const crop0 = this.regionCrops.get(0)!, crop1 = this.regionCrops.get(1)!;
+      const [result, regional0, regional1] = await Promise.all([
+        this.infer(mediaTimeMs, null, null, source),
+        this.infer(mediaTimeMs, crop0, 0, source),
+        this.infer(mediaTimeMs, crop1, 1, source),
+      ]);
+      let detections: DetectedLandmark[][] = result.landmarks;
+      const accepted = assignPlayerSlots(detections, 2);
+      for (const [id, crop, regional] of [[0, crop0, regional0], [1, crop1, regional1]] as const) {
+        const restored = regional.landmarks.map(p => restoreVideoLandmarks(p, crop, width, height));
+        const candidate = assignPlayerSlots(restored, 2).find(p => p.playerId === id);
+        const chosen = selectVideoPose(accepted.find(p => p.playerId === id), candidate, this.previousPoses.get(id), mediaTimeMs, width / height);
+        if (!chosen) {
+          detections = detections.filter(p => ((p[23].x + p[24].x) / 2 < .5 ? 1 : 0) !== id);
+          continue;
+        }
+        this.previousPoses.set(id, { pose: chosen, time: mediaTimeMs });
+        detections = detections.filter(p => ((p[23].x + p[24].x) / 2 < .5 ? 1 : 0) !== id);
+        detections.push(chosen.landmarks.map(({ confidence, ...p }) => ({ ...p, visibility: confidence, presence: confidence })));
+      }
+      return detections;
+    }
     const result = await this.infer(mediaTimeMs, null, null, source);
     let detections: DetectedLandmark[][] = result.landmarks;
     if (this.captureMode !== 'both') return detections;
@@ -393,6 +419,10 @@ export class VideoImporter {
     try {
       const status = { ...await this.initialize('VIDEO'), filename, durationMs, targetRateHz: this.sampleRate, captureMode: this.captureMode,
         cleanup: this.cleanup ? { ...CLEANUP_SETTINGS } : false };
+      if (this.captureMode === 'both') {
+        for (const id of [0, 1]) this.regionCrops.set(id, fixedVideoCrop(this.calibrationPoses, id, input.width, input.height));
+        await Promise.all([this.ensureRegionWorker(0), this.ensureRegionWorker(1)]);
+      }
       const header: CaptureStart = { sourceKind: 'video', sessionId: this.sessionId, input: { width: input.width, height: input.height },
         playerCount: 2, modelId: this.model.id, audioPlaybackRate: null, extensionBases: [] };
       const writer = new PoseFileWriter(captureHeader(header));
@@ -402,6 +432,7 @@ export class VideoImporter {
       this.players = new Set(); this.batchCount = 0; this.recordCount = 0;
       const slots = new PlayerSlotMapper();
       let lastTime = -Infinity, pending: FrameInput[] = [];
+      let lastProgressAt = -Infinity, lastProgress: ImportProgress | null = null, lastFraction = -1, lastMessage = '';
       const flush = async () => {
         if (!pending.length) return;
         await this.upload(`${path}/batches?batchId=${this.batchCount}`, writer.frames(pending));
@@ -432,8 +463,18 @@ export class VideoImporter {
               seekTime: timingMethod === 'seek-time' });
             lastTime = mediaTimeMs;
             firstTime ??= mediaTimeMs;
-            this.onProgress({ fraction: Math.min(1, (mediaTimeMs - firstTime) / durationMs),
-              message: `Processing video · ${this.recordCount} samples · ${method} · ${status.delegate}` });
+            const fraction = Math.min(1, (mediaTimeMs - firstTime) / durationMs);
+            const message = `Processing video · ${this.recordCount} samples · ${method} · ${status.delegate}`;
+            lastMessage = message;
+            const now = performance.now();
+            if (now - lastProgressAt >= 100 || fraction >= 1) {
+              this.onProgress({ fraction, message });
+              lastProgressAt = now;
+              lastFraction = fraction;
+              lastProgress = null;
+            } else {
+              lastProgress = { fraction, message };
+            }
             if (pending.length >= 100) await flush();
           }
           next = upcoming ?? frames.next();
@@ -442,6 +483,9 @@ export class VideoImporter {
       await flush();
       if (this.recordCount < 2) throw Error('Video needs at least two distinct frames');
       if (!this.players.size) throw Error('No dancers detected in this video');
+      if (lastProgress || lastFraction < 1) {
+        this.onProgress({ fraction: 1, message: lastProgress?.message ?? lastMessage });
+      }
       this.processed = true;
     } finally { this.closeWorker(); }
   }

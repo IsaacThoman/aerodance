@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { JOINT_NAMES } from "../../../packages/pose/choreography.ts";
 import type { ProjectV3 } from "../core.ts";
 import { timeLabel } from "./format.ts";
@@ -12,6 +13,8 @@ const AXES = ["x", "y", "z"] as const;
 export default function PoseInspector({ project, busy, workspace, editor }: PoseInspectorProps) {
   const { readOnly, showingTake, cursor, playing, seek, setDraftJoint } = workspace;
   const { playerId, joint, setJoint, pointGroup, setPointGroup, selectedJoint, jointEdit } = editor;
+  const editContext = `${playerId}-${joint}-${cursor}-${project.operationCursor}`;
+  const [editing, setEditing] = useState<{ axis: typeof AXES[number]; context: string; text: string } | null>(null);
   return (
     <>
       <label>
@@ -66,38 +69,49 @@ export default function PoseInspector({ project, busy, workspace, editor }: Pose
             : `at ${timeLabel(cursor)}`}
         </small>
         <div className="coordinates">
-          {AXES.map((k) => (
-            <label key={k}>
-              {k.toUpperCase()}
-              <input
-                aria-label={`Landmark ${k.toUpperCase()}`}
-                type="number"
-                step=".001"
-                disabled={!selectedJoint || readOnly || busy}
-                key={`${playerId}-${joint}-${cursor}-${project.operationCursor}-${selectedJoint?.[k]}`}
-                defaultValue={selectedJoint?.[k]?.toFixed(5) || "0"}
-                onFocus={() => {
-                  if (playing) seek(cursor);
-                }}
-                onBlur={(e) => {
-                  const text = e.currentTarget.value,
-                    v = Number(text);
-                  if (
-                    text.trim() &&
-                    Number.isFinite(v) &&
-                    selectedJoint &&
-                    Math.abs(v - selectedJoint[k]) > 1e-6
-                  )
-                    jointEdit(
-                      playerId,
-                      joint,
-                      { ...selectedJoint, [k]: v },
-                      true,
-                    );
-                }}
-              />
-            </label>
-          ))}
+          {AXES.map((k) => {
+            const displayValue = selectedJoint?.[k]?.toFixed(5) ?? "0";
+            const value =
+              !readOnly && !busy && selectedJoint && editing?.axis === k && editing.context === editContext
+                ? editing.text
+                : displayValue;
+            return (
+              <label key={k}>
+                {k.toUpperCase()}
+                <input
+                  aria-label={`Landmark ${k.toUpperCase()}`}
+                  type="number"
+                  step=".001"
+                  disabled={!selectedJoint || readOnly || busy}
+                  value={value}
+                  onFocus={() => {
+                    if (playing) seek(cursor);
+                    setEditing({ axis: k, context: editContext, text: displayValue });
+                  }}
+                  onChange={(e) => {
+                    setEditing({ axis: k, context: editContext, text: e.currentTarget.value });
+                  }}
+                  onBlur={(e) => {
+                    const text = e.currentTarget.value,
+                      v = Number(text);
+                    setEditing(null);
+                    if (
+                      text.trim() &&
+                      Number.isFinite(v) &&
+                      selectedJoint &&
+                      Math.abs(v - selectedJoint[k]) > 1e-6
+                    )
+                      jointEdit(
+                        playerId,
+                        joint,
+                        { ...selectedJoint, [k]: v },
+                        true,
+                      );
+                  }}
+                />
+              </label>
+            );
+          })}
         </div>
         <div className="confidence">
           <span>

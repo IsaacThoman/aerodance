@@ -55,16 +55,23 @@ export async function extractVideoAudio(file: File, durationMs: number, signal: 
     if (!await track.canDecode()) throw Error('This browser cannot decode the video’s audio. Uncheck “Use video audio as song audio” and import song audio separately.');
     const wave = new VideoWave(track.sampleRate, track.numberOfChannels, durationMs);
     const sink = new AudioBufferSink(track);
-    let decoded = false;
+    let decoded = false, lastProgressAt = -Infinity, lastFraction = -1;
     for await (const { buffer, timestamp } of sink.buffers()) {
       signal.throwIfAborted();
       if (timestamp * 1000 >= durationMs) break;
       wave.write(buffer, timestamp);
       decoded = true;
-      onProgress({ fraction: Math.min(1, Math.max(0, timestamp * 1000 / durationMs)), message: 'Extracting video audio…' });
+      const fraction = Math.min(1, Math.max(0, timestamp * 1000 / durationMs));
+      const now = performance.now();
+      if (now - lastProgressAt >= 100 || fraction >= 1) {
+        onProgress({ fraction, message: 'Extracting video audio…' });
+        lastProgressAt = now;
+        lastFraction = fraction;
+      }
     }
     signal.throwIfAborted();
     if (!decoded) throw Error('The video’s audio track is empty. Uncheck “Use video audio as song audio” to import poses only.');
+    if (lastFraction < 1) onProgress({ fraction: 1, message: 'Extracting video audio…' });
     return { file: new File([wave.bytes], `${file.name.replace(/\.[^.]+$/, '')}.wav`, { type: 'audio/wav' }), durationMs: Math.round(wave.frames * 1000 / wave.sampleRate) };
   } catch (error) {
     signal.throwIfAborted();

@@ -89,6 +89,26 @@ export default function Timeline({ project, studio, workspace, compiled, editor,
       );
     })
   ), [tracks, takes, compiledSamples, duration, selectedPlayer, selectPlayer]);
+  const waveform = useMemo(() => (
+    <svg
+      className="waveform"
+      viewBox="0 0 900 55"
+      preserveAspectRatio="none"
+      aria-label="Audio waveform"
+    >
+      {peaks.map((peak, i) => (
+        <line
+          key={i}
+          x1={i * 3}
+          x2={i * 3}
+          y1={27 - peak * 25}
+          y2={27 + peak * 25}
+          stroke="#a4cdb8"
+          strokeWidth="1.5"
+        />
+      ))}
+    </svg>
+  ), [peaks]);
   return (
     <section className="timeline panel">
       <div className="transport">
@@ -283,24 +303,7 @@ export default function Timeline({ project, studio, workspace, compiled, editor,
               }
             ></button>
           ))}
-        <svg
-          className="waveform"
-          viewBox="0 0 900 55"
-          preserveAspectRatio="none"
-          aria-label="Audio waveform"
-        >
-          {peaks.map((peak, i) => (
-            <line
-              key={i}
-              x1={i * 3}
-              x2={i * 3}
-              y1={27 - peak * 25}
-              y2={27 + peak * 25}
-              stroke="#a4cdb8"
-              strokeWidth="1.5"
-            />
-          ))}
-        </svg>
+        {waveform}
         {!showingTake &&
           trackLanes}
 

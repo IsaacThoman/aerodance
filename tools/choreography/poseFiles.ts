@@ -55,9 +55,8 @@ export function encodeTake(take: Take): Uint8Array<ArrayBuffer> {
     ...(take.provenance == null ? {} : { provenance: take.provenance }),
   }, take.samples, "takeTimeMs", frame ? { calibrationFrame: { timeMs: frame.mediaTimeMs, poses: frame.poses } } : {}));
 }
-/** The take a file holds, with the metadata its project summary keeps; unvalidated. */
-export function decodeTake(bytes: Uint8Array, summary: TakeSummary): Take {
-  const f = decodeKind(bytes, "take"), calibration = f.calibrationFrame;
+function takeFromFrames(f: PoseFrames, summary: TakeSummary): Take {
+  const calibration = f.calibrationFrame;
   return {
     schema: "aerodance.take", schemaVersion: 1,
     takeId: summary.takeId, name: summary.name, source: summary.source,
@@ -71,6 +70,10 @@ export function decodeTake(bytes: Uint8Array, summary: TakeSummary): Take {
     provenance: isObject(f.provenance) ? f.provenance : null,
     sha256: summary.sha256,
   };
+}
+/** The take a file holds, with the metadata its project summary keeps; unvalidated. */
+export function decodeTake(bytes: Uint8Array, summary: TakeSummary): Take {
+  return takeFromFrames(decodeKind(bytes, "take"), summary);
 }
 
 export function encodeTrack(data: TrackData): Uint8Array<ArrayBuffer> {
@@ -155,7 +158,7 @@ export function importedPoseFile(bytes: Uint8Array, name: string, takeId: string
   if (f.kind === "take") {
     // The menu capture keeps the legacy demo's provenance, so review still flags it.
     const source = isObject(f.provenance) && f.provenance.legacySmoothed === true ? "legacy-demo" : "imported";
-    return decodeTake(bytes, { takeId, name, source, input: captureInput(f), offsetMs: 0, timeScale: 1, createdAt });
+    return takeFromFrames(f, { takeId, name, source, input: captureInput(f), offsetMs: 0, timeScale: 1, createdAt });
   }
   if (f.kind !== "choreography") throw Error("Import a take or choreography .adpose file");
   return {

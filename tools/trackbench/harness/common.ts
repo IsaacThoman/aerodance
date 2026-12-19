@@ -188,14 +188,15 @@ export function loadScene(id: string, dir = sceneDir(id)): Scene {
     focal: NaN, focalSource: '', focalFromGt: null,
     features: spec.room?.features ?? [],
   };
-  const { focal, source } = focalOf(scene);
+  const focalFromGt = estimateFocal(gt, aspect);
+  const { focal, source } = focalOf(scene, focalFromGt);
   scene.focal = focal; scene.focalSource = source;
-  scene.focalFromGt = estimateFocal(gt, aspect);
+  scene.focalFromGt = focalFromGt;
   return scene;
 }
 
 /** The camera's focal length in picture heights: from meta's intrinsics, else the spec's field of view, else estimated from the GT. */
-function focalOf(scene: Scene): { focal: number; source: string } {
+function focalOf(scene: Scene, focalFromGt: number | null): { focal: number; source: string } {
   const m = scene.meta;
   const hfov = m.camera?.hfov_deg ?? scene.spec.camera?.hfov_deg;
   // Over 90 degrees the picture (and GT) are barrel-distorted after rendering, so the pinhole
@@ -205,8 +206,7 @@ function focalOf(scene: Scene): { focal: number; source: string } {
   if (!distorted && typeof fx === 'number' && fx > 0) return { focal: fx / scene.height, source: 'meta.intrinsics' };
   // (Over 90 degrees the generator adds barrel distortion, so a pinhole focal length is wrong there.)
   if (typeof hfov === 'number' && hfov > 0 && hfov <= 90) return { focal: scene.aspect / (2 * Math.tan(hfov * Math.PI / 360)), source: 'hfov' };
-  const est = estimateFocal(scene.gt, scene.aspect);
-  return { focal: est ?? 1.2, source: est ? 'gt-estimate' : 'default' };
+  return { focal: focalFromGt ?? 1.2, source: focalFromGt ? 'gt-estimate' : 'default' };
 }
 
 /**

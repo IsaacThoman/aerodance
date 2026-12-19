@@ -53,6 +53,11 @@ export default function PreviewPanel({ workspace, editor, live, compiled, origin
         : null,
     [selectedTake],
   );
+  const originalSamples = !readOnly && mode !== "characters" ? original?.samples : undefined;
+  const raw = useMemo(
+    () => (originalSamples ? sampleSnapshot(originalSamples, cursor) : null),
+    [originalSamples, cursor],
+  );
   return (
     <>
       <div className="preview-bar">
@@ -115,11 +120,7 @@ export default function PreviewPanel({ workspace, editor, live, compiled, origin
       </div>
       <Preview
         snapshot={snapshot}
-        raw={
-          !readOnly && original
-            ? sampleSnapshot(original.samples, cursor)
-            : null
-        }
+        raw={raw}
         tracks={
           showingLive
             ? liveTracks || []

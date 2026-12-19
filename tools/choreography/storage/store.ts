@@ -17,7 +17,6 @@ import type { PlayerCount } from "../../../packages/pose/choreography.ts";
 import { bundleSongId, songChoreographyFromTimeline } from "../../../packages/pose/song.ts";
 import type { ChecksumManifest, Song } from "../../../packages/pose/song.ts";
 import { encodePoseFile } from "../../../packages/pose/binary.ts";
-import { readZip } from "../../../packages/pose/zip.ts";
 
 /** An error the API answers with this HTTP status. */
 export type HttpError = Error & { status: number };
@@ -44,10 +43,27 @@ export const id = (value: unknown): string => {
   if (typeof value !== "string" || !/^[a-zA-Z0-9-]{1,80}$/.test(value)) throw Error("Invalid ID");
   return value;
 };
+function firstZipEntry(bytes: Uint8Array): string {
+  if (bytes.length < 22) throw Error("Invalid ZIP");
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (bytes.length >= 30 && view.getUint32(0, true) === 0x04034b50) {
+    const len = view.getUint16(26, true);
+    if (len > 0 && 30 + len <= bytes.length) return decode(bytes.subarray(30, 30 + len));
+  }
+  const floor = Math.max(0, bytes.length - 65557);
+  let end = bytes.length - 22;
+  while (end >= floor && view.getUint32(end, true) !== 0x06054b50) end--;
+  if (end < floor) throw Error("Invalid ZIP");
+  const cursor = view.getUint32(end + 16, true);
+  if (cursor + 46 > end || view.getUint32(cursor, true) !== 0x02014b50) throw Error("Invalid ZIP directory");
+  const len = view.getUint16(cursor + 28, true);
+  if (cursor + 46 + len > end) throw Error("Truncated ZIP directory");
+  return decode(bytes.subarray(cursor + 46, cursor + 46 + len));
+}
 /** The file name a project download is saved as; a song bundle is named after its song folder. */
 export async function downloadName(p: Project, kind: "backup" | "export", bytes: Uint8Array): Promise<string> {
   if (kind === "backup") return `${p.projectId}.aerodance-project.zip`;
-  const [first] = (await readZip(bytes)).keys();
+  const first = firstZipEntry(bytes);
   return `${first.split("/")[0]}-r${p.revision}.aerodance-song.zip`;
 }
 export interface CompileResult { data: CompiledChoreography; report: ReviewReport; }
@@ -115,21 +131,43 @@ export class Store {
       }
       // A take added since the stored revision must match the file it summarizes.
       const known = new Set(isObject(current) && Array.isArray(current.takes) ? current.takes.map(t => isObject(t) ? t.takeId : null) : []);
-      for (const t of project.takes) {
-        const bytes = await this.files.read(this.takePath(project.projectId, t.takeId)).catch((e: unknown) => {
+      const knownTracks = new Set<string>();
+      if (isObject(current) && Array.isArray(current.tracks)) {
+        for (const tr of current.tracks) {
+          if (!isObject(tr) || typeof tr.playerId !== "number") continue;
+          if (typeof tr.dataId === "string") knownTracks.add(`${tr.playerId}:${tr.dataId}`);
+          if (typeof tr.originalDataId === "string") knownTracks.add(`${tr.playerId}:${tr.originalDataId}`);
+        }
+      }
+      const takeChecks = project.takes.map(async (t) => {
+        const path = this.takePath(project.projectId, t.takeId);
+        if (known.has(t.takeId)) {
+          await this.require(path);
+          return;
+        }
+        const bytes = await this.files.read(path).catch((e: unknown) => {
           if (isMissing(e)) throw Object.assign(Error("Project/asset not found"), { code: "ENOENT" });
           throw e;
         });
-        if (!known.has(t.takeId) && t.sha256 !== await sha(bytes)) throw Error("Take metadata does not match the stored take");
-      }
+        if (t.sha256 !== await sha(bytes)) throw Error("Take metadata does not match the stored take");
+      });
+      const trackChecks: Promise<void>[] = [];
       for (const track of project.tracks)
         for (const dataId of new Set(
           [track.dataId, track.originalDataId].filter((v): v is string => Boolean(v)),
         )) {
-          const data = decodeTrack(await this.files.read(this.trackPath(project.projectId, dataId)));
-          if (data.playerId !== track.playerId || data.dataId !== dataId)
-            throw Error("Track snapshot belongs to another player");
+          const path = this.trackPath(project.projectId, dataId);
+          if (knownTracks.has(`${track.playerId}:${dataId}`)) {
+            trackChecks.push(this.require(path));
+          } else {
+            trackChecks.push((async () => {
+              const data = decodeTrack(await this.files.read(path));
+              if (data.playerId !== track.playerId || data.dataId !== dataId)
+                throw Error("Track snapshot belongs to another player");
+            })());
+          }
         }
+      await Promise.all([...takeChecks, ...trackChecks]);
       const next = {
         ...project,
         revision: (typeof current?.revision === "number" ? current.revision : 0) + 1,
@@ -191,11 +229,15 @@ export class Store {
   }
   /** The project's takes and track snapshots, validated. */
   async takes(p: ProjectV3): Promise<StudioAssets> {
-    const entries = await Promise.all(
-      p.takes.map(async (t): Promise<[string, Take | TrackData]> => [t.takeId, await this.take(p.projectId, t)]),
-    );
-    for (const dataId of trackDataIds(p)) entries.push([dataId, await this.track(p.projectId, dataId)]);
-    return new Map(entries);
+    const [takeEntries, trackEntries] = await Promise.all([
+      Promise.all(
+        p.takes.map(async (t): Promise<[string, Take | TrackData]> => [t.takeId, await this.take(p.projectId, t)]),
+      ),
+      Promise.all(
+        trackDataIds(p).map(async (dataId): Promise<[string, Take | TrackData]> => [dataId, await this.track(p.projectId, dataId)]),
+      ),
+    ]);
+    return new Map([...takeEntries, ...trackEntries]);
   }
   async open(projectId: string): Promise<ProjectV3> {
     return this.project(projectId);
@@ -247,7 +289,11 @@ export class Store {
     });
   }
   async compile(p: ProjectV3): Promise<CompileResult> {
-    const data = compileProject(p, await this.takes(p));
+    const activeIds = [...new Set(p.tracks.map(t => t.dataId).filter((v): v is string => Boolean(v)))];
+    const assets: StudioAssets = new Map(
+      await Promise.all(activeIds.map(async (dataId): Promise<[string, TrackData]> => [dataId, await this.track(p.projectId, dataId)])),
+    );
+    const data = compileProject(p, assets);
     data.provenance.settingsHash = await sha(
       json({
         operations: p.operations.slice(0, p.operationCursor),
@@ -269,7 +315,8 @@ export class Store {
     if (await sha(audio) !== p.audio.sha256)
       throw Error("Audio integrity check failed");
     const markers = data.markers.map(({ songTimeMs, kind, label }) => ({ timeMs: songTimeMs, kind, label }));
-    const songId = await bundleSongId(p.audio.sha256, songChoreographyFromTimeline({ ...data, songId: "" }, { markers }));
+    const motion = songChoreographyFromTimeline({ ...data, songId: "" }, { markers });
+    const songId = await bundleSongId(p.audio.sha256, motion);
     const song: Song = {
       schema: "aerodance.song",
       schemaVersion: 1,
@@ -296,10 +343,11 @@ export class Store {
     };
     const files = new Map([
       ["song.json", json(song)],
-      ["choreography.adpose", encodePoseFile(songChoreographyFromTimeline({ ...data, songId }, {
-        markers,
+      ["choreography.adpose", encodePoseFile({
+        ...motion,
+        song: { ...motion.song, songId },
         provenance: data.provenance,
-      }))],
+      })],
       [filename, audio],
     ]);
     const checksums: ChecksumManifest = {
