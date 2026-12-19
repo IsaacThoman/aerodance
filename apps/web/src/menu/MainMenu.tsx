@@ -14,11 +14,15 @@ import type { Fullscreen } from './useFullscreen.ts';
 // The title's height is the same in either display mode (menuLayout only moves and sizes it).
 import { PLAYERS_TITLE_Y, TITLE as HOME_TITLE, menuLayout } from './layout.ts';
 import { displayDesign } from '../display.ts';
-import { HAS_SONGS, createSongsPanel } from './songsPanel.ts';
-import { MINIGAMES as GAMES } from '../minigames/registry.ts';
+import { appFiles, appSongs } from '../host.ts';
 import type { SongsPanel, SongsWidget } from './songsPanel.ts';
-import { createTransferPanel } from './transferPanel.ts';
 import type { TransferPanel, TransferWidget } from './transferPanel.ts';
+
+// Settings has a Songs panel when this browser or app can store songs (matches songsPanel.ts).
+const HAS_SONGS = typeof indexedDB !== 'undefined' || appSongs() || appFiles();
+// Experiments button is shown whenever there are minigames registered (table-tennis is bundled).
+const HAS_MINIGAMES = true;
+const EMPTY_BLUR = { panes: [] as ReturnType<typeof buttonPane>[], alpha: 0, offsetX: 0 };
 
 /**
  * Title menu drawn in-engine (see ui/useCanvasUI.ts), laid out in the selected display mode and
@@ -269,10 +273,9 @@ interface MenuState {
   /** The widget the keyboard cursor goes to once the screen is in (going back). */
   refocus: string | null;
   reported?: MenuScreen;
+  /** Last written values on canvas.dataset so unchanged frames cause zero DOM mutations. */
+  datasetCache: Record<string, string | undefined>;
 }
-
-// The main screen has Minigames while there are any to play.
-const HAS_MINIGAMES = GAMES.length > 0;
 
 export default function MainMenu({
   visible = true, initialScreen = 'main', transferCode = '', playerCount = 1, onPlayerCountChange, onStart, onMinigames, refocus, onSettingsOpen, onScreenChange, sound, onSoundChange, graphics, onGraphicsChange,
@@ -306,7 +309,7 @@ export default function MainMenu({
     ],
   };
   const menu = useRef<MenuState>({
-    spin: 0, gearAngle: 0, alpha: 0, screen: 'main', next: 'main', swap: 1, drawnSound: null, drawnGraphics: null, drawnFullscreen: null, drawnCount: null, drawnSongs: '', titleY: TITLE.y, titleAlpha: 1, refocus: null,
+    spin: 0, gearAngle: 0, alpha: 0, screen: 'main', next: 'main', swap: 1, drawnSound: null, drawnGraphics: null, drawnFullscreen: null, drawnCount: null, drawnSongs: '', titleY: TITLE.y, titleAlpha: 1, refocus: null, datasetCache: {},
   });
   const props = useRef<MainMenuProps>({ sound, graphics });
   props.current = { visible, playerCount, onPlayerCountChange, onStart, onMinigames, onSettingsOpen, onScreenChange, sound, onSoundChange, graphics, onGraphicsChange };
@@ -329,24 +332,82 @@ export default function MainMenu({
     m.next = screen;
   };
   const live = () => !!props.current.visible && m.alpha > 0.3 && m.screen === m.next;
-  // ui is assigned below, before the panel first asks for it.
-  const songs = useMemo<SongsPanel>(() => createSongsPanel({
-    layout: () => layoutRef.current,
-    ui: (): CanvasUI<SongsWidget> => ui,
-    showing: () => !!props.current.visible && m.next === 'settings',
-    toDesign: (x, y): Point => {
-      const rect = gl.domElement.getBoundingClientRect();
-      return { x: ((x - rect.left) / rect.width) * ui.w, y: ((y - rect.top) / rect.height) * ui.h + ui.scroll };
-    },
-    onTransfer: () => go('transfer'),
+  // Lazy proxies keep songsPanel/transferPanel (and customSongs/zip/uqr/pairing) off the initial
+  // main bundle; each loads on first visit to Settings or Transfer and opens immediately on resolve.
+  const songs = useMemo<SongsPanel>(() => {
+    let real: SongsPanel | null = null;
+    let loading: Promise<void> | null = null;
+    let isOpen = false;
+    let disposed = false;
+    const ensure = () => {
+      if (real || loading || disposed) return;
+      loading = import('./songsPanel.ts').then(({ createSongsPanel }) => {
+        if (disposed) return;
+        real = createSongsPanel({
+          layout: () => layoutRef.current,
+          ui: (): CanvasUI<SongsWidget> => ui,
+          showing: () => !!props.current.visible && m.next === 'settings',
+          toDesign: (x, y): Point => {
+            const rect = gl.domElement.getBoundingClientRect();
+            return { x: ((x - rect.left) / rect.width) * ui.w, y: ((y - rect.top) / rect.height) * ui.h + ui.scroll };
+          },
+          onTransfer: () => go('transfer'),
+        });
+        if (isOpen) real.open();
+        ui.invalidate();
+      });
+    };
+    return {
+      open() { isOpen = true; if (real) real.open(); else ensure(); },
+      close() { isOpen = false; real?.close(); },
+      widgets: () => real?.widgets() ?? [],
+      activate: (wdg) => real?.activate(wdg) ?? false,
+      draw: (g, hover, press, time) => real?.draw(g, hover, press, time),
+      key: () => real?.key() ?? (isOpen ? 'loading' : ''),
+      busy: () => real?.busy() ?? false,
+      report: () => real?.report() ?? {},
+      dispose() { disposed = true; real?.dispose(); },
+    };
   // One panel for the menu's life: ui is the same object every render.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [m]);
-  const transfer = useMemo<TransferPanel>(() => createTransferPanel({
-    layout: () => layoutRef.current,
-    ui: (): CanvasUI<TransferWidget> => ui,
+  }, [m]);
+  const transfer = useMemo<TransferPanel>(() => {
+    let real: TransferPanel | null = null;
+    let loading: Promise<void> | null = null;
+    let isOpen = false;
+    let pendingOpenCode = '';
+    let disposed = false;
+    const ensure = () => {
+      if (real || loading || disposed) return;
+      loading = import('./transferPanel.ts').then(({ createTransferPanel }) => {
+        if (disposed) return;
+        real = createTransferPanel({
+          layout: () => layoutRef.current,
+          ui: (): CanvasUI<TransferWidget> => ui,
+        });
+        if (isOpen) real.open(pendingOpenCode);
+        pendingOpenCode = '';
+        ui.invalidate();
+      });
+    };
+    return {
+      open(code?: string) {
+        isOpen = true;
+        if (real) real.open(code);
+        else { pendingOpenCode = code ?? ''; ensure(); }
+      },
+      close() { isOpen = false; pendingOpenCode = ''; real?.close(); },
+      widgets: () => real?.widgets() ?? [],
+      activate: (wdg) => real?.activate(wdg) ?? false,
+      keyDown: (e) => real?.keyDown(e) ?? false,
+      draw: (g, hover, press, time) => real?.draw(g, hover, press, time),
+      key: () => real?.key() ?? (isOpen ? 'loading' : ''),
+      busy: () => real?.busy() ?? false,
+      report: () => real?.report() ?? {},
+      dispose() { disposed = true; real?.dispose(); },
+    };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [m]);
+  }, [m]);
   // The code to join, used by the first visit to the transfer screen only.
   const pendingCode = useRef(transferCode);
   const setCount = (n: number) => {
@@ -423,6 +484,20 @@ export default function MainMenu({
     },
     update: (dt, s) => {
       const shown = !!props.current.visible;
+      const { dataset } = gl.domElement;
+      const setData = (key: string, value: string | undefined) => {
+        if (m.datasetCache[key] === value) return;
+        m.datasetCache[key] = value;
+        if (value === undefined) delete dataset[key];
+        else dataset[key] = value;
+      };
+      // Hidden and fully faded out: skip easing, panel keys, and DOM writes.
+      if (!shown && m.alpha === 0) {
+        if (m.reported === 'settings') { songs.close(); m.reported = undefined; }
+        if (m.reported === 'transfer') { transfer.close(); m.reported = undefined; }
+        setData('menuReady', 'false');
+        return;
+      }
       // Screen change: fade the current screen out, swap, fade the next one in.
       if (m.next !== m.screen) {
         m.swap = Math.max(0, m.swap - dt * 7);
@@ -455,16 +530,18 @@ export default function MainMenu({
         m.reported = m.screen;
         props.current.onScreenChange?.(m.screen);
       }
-      const songsKey = `${songs.key()}|${transfer.key()}`;
-      if (songsKey !== m.drawnSongs || songs.busy() || transfer.busy()) { m.drawnSongs = songsKey; s.invalidate(); }
-      const { dataset } = gl.domElement;
-      Object.assign(dataset, songs.report());
-      // The transfer screen's, gone while it isn't showing.
-      for (const [key, value] of Object.entries(transfer.report())) { if (value) dataset[key] = value; else delete dataset[key]; }
-      dataset.menuScreen = m.screen;
-      dataset.menuPlayers = String(count());
-      dataset.menuMinigames = String(HAS_MINIGAMES);
-      dataset.menuReady = String(shown && m.alpha > 0.5 && m.screen === m.next && m.swap > 0.95);
+      if (m.screen === 'settings' || m.screen === 'transfer') {
+        const songsKey = `${songs.key()}|${transfer.key()}`;
+        if (songsKey !== m.drawnSongs || songs.busy() || transfer.busy()) { m.drawnSongs = songsKey; s.invalidate(); }
+      }
+      const rep = songs.report();
+      for (const key in rep) setData(key, rep[key]);
+      const tr = transfer.report();
+      for (const key in tr) setData(key, tr[key] || undefined);
+      setData('menuScreen', m.screen);
+      setData('menuPlayers', String(count()));
+      setData('menuMinigames', String(HAS_MINIGAMES));
+      setData('menuReady', String(shown && m.alpha > 0.5 && m.screen === m.next && m.swap > 0.95));
     },
     opacity: () => m.alpha,
     draw: (g, s) => {
@@ -512,11 +589,13 @@ export default function MainMenu({
   // Frosted glass: the world blurred inside the glass buttons and Settings' panels only,
   // lifting, fading and sliding with them (drawn just before the overlay).
   useGlassBlur(() => {
+    const alpha = m.alpha * m.swap;
+    if (alpha < 0.005) return EMPTY_BLUR;
     const panes = m.screen === 'main' ? [buttonPane(ui, 'start', START), ...(MINIGAMES ? [buttonPane(ui, 'minigames', MINIGAMES)] : []), buttonPane(ui, 'settings', SETTINGS)]
       : m.screen === 'players' ? [buttonPane(ui, 'go', PLAYERS_GO)]
         : m.screen === 'transfer' ? [panelPane(layout.TRANSFER_CONNECT), panelPane(layout.SONGS)]
           : [panelPane(SOUND), panelPane(layout.GRAPHICS), ...(HAS_SONGS ? [panelPane(layout.SONGS)] : [])];
-    return { panes, alpha: m.alpha * m.swap, offsetX: (1 - m.swap) * -24 };
+    return { panes, alpha, offsetX: (1 - m.swap) * -24 };
   });
 
   // Reopening the menu lands on initialScreen (Back from Song Select returns to players), with

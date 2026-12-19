@@ -1,11 +1,12 @@
-import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { useFrame, useThree } from '@react-three/fiber';
 import AeroWorld from './aero/AeroWorld.tsx';
-import BackdropView from './backdrop/BackdropView.tsx';
 import type { BackgroundId } from './backdrop/backgrounds.ts';
 import Veil from './stage/Veil.tsx';
 import type { Fade } from './stage/Veil.tsx';
 import { aeroHide } from './diagnostics.ts';
+
+const BackdropView = lazy(() => import('./backdrop/BackdropView.tsx'));
 
 const FADE_UP = 0.25;
 const FADE_DOWN = 0.6;
@@ -82,7 +83,7 @@ export default function Scene({ paused = false, background }: { paused?: boolean
     <>
       {shown === 'skyline'
         ? <AeroWorld speed={1} paused={paused} hide={aeroHide} onShown={onWorldShown} />
-        : <BackdropView id={shown} paused={paused} onReady={onBackdropReady} />}
+        : <Suspense fallback={null}><BackdropView id={shown} paused={paused} onReady={onBackdropReady} /></Suspense>}
       <Veil fade={fade} />
     </>
   );

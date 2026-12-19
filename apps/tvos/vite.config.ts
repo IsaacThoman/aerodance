@@ -12,6 +12,15 @@ const root = (path: string) => fileURLToPath(new URL(`../../${path}`, import.met
 export default defineConfig({
   root: root('apps/web'),
   plugins: [react(), {
+    // Apple TV has no webcam; drop the worker constructor before Vite's worker plugin bundles
+    // the 173 KB MediaPipe worker into apps/tvos/dist/assets/.
+    name: 'tvos-no-webcam-worker',
+    enforce: 'pre',
+    transform(code, id) {
+      if (!id.replace(/\\/g, '/').endsWith('/packages/pose/browser/WebcamPoseSource.ts')) return null;
+      return code.replace(/new Worker\(new URL\(['"]\.\/pose\.worker\.ts['"],\s*import\.meta\.url\)[^)]*\)/g, "(() => { throw Error('Webcam unsupported'); })()");
+    },
+  }, {
     name: 'song-discovery',
     async writeBundle(options) {
       const catalog = await discoverSongs(root('apps/web/public/songs/'));
@@ -21,7 +30,7 @@ export default defineConfig({
   }],
   resolve: { dedupe: ['react', 'react-dom', 'three', '@react-three/fiber'] },
   // Classic scripts have no import.meta; the host's page URL stands in for the script's.
-  define: { 'import.meta.url': JSON.stringify('http://aerodance.local/game.js') },
+  define: { 'import.meta.url': JSON.stringify('http://aerodance.local/game.js'), __TVOS__: true },
   worker: { format: 'iife' },
   build: {
     outDir: root('apps/tvos/dist'),

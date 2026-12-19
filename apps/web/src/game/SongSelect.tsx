@@ -667,7 +667,7 @@ export default function SongSelect({
   });
   // The rows' dancers, rendered in-engine on the first draw (see the rows' content above).
   const sprites = useMemo(() => createCastSprites(gl, () => ui.invalidate()), [gl, ui]);
-  useEffect(() => { void sprites.preload(); }, [sprites]);
+  useEffect(() => { if (visible) void sprites.preload(); }, [sprites, visible]);
 
   // The songs in view, fading with their rows.
   const songPanes = () => {

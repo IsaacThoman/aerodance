@@ -1,12 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Canvas } from '@react-three/fiber';
 import RemoteScreen, { BACK_LABELS, KEYS, statusLine } from './RemoteScreen.tsx';
 import { backAction, listen, post } from './bridge.ts';
 import type { GamePage, RemoteKey } from './bridge.ts';
 import { remoteLayout } from './layout.ts';
 import type { RemoteButton } from './layout.ts';
-import { phoneDesign } from '../phone/layout.ts';
-import { Background, PhoneRenderResolution } from '../phone/pageCanvas.tsx';
+import { phoneBuffer, phoneDesign } from '../phone/layout.ts';
 import { MIN_TOUCH_PX } from '../ui/hit.ts';
 import type { Circle, Rect } from '../ui/draw.ts';
 
@@ -37,6 +35,7 @@ export default function RemoteApp() {
   const [shown, setShown] = useState(true);
   const lastKey = useRef({ key: '', at: -Infinity });
   const frame = useRef<HTMLDivElement>(null);
+  const [canvas, setCanvas] = useState<HTMLCanvasElement | null>(null);
   const [size, setSize] = useState({ w: 0, h: 0 });
 
   useLayoutEffect(() => {
@@ -70,14 +69,12 @@ export default function RemoteApp() {
     if (last.key === key && performance.now() - last.at < SAME_PRESS_MS) return;
     send(key, false);
   };
+  const buf = phoneBuffer(size.w || 1, size.h || 1);
   const back = BACK_LABELS[backAction(page)].label;
   return (
     <div className="canvas-frame phone" ref={frame}>
-      <Canvas dpr={1} flat frameloop="demand" camera={{ fov: 66, near: 0.3, far: 6500 }}>
-        <PhoneRenderResolution />
-        <Background />
-        <RemoteScreen page={page} shown={shown} onKey={send} />
-      </Canvas>
+      <canvas ref={setCanvas} />
+      <RemoteScreen canvas={canvas} bufferWidth={buf.w} bufferHeight={buf.h} page={page} shown={shown} onKey={send} />
       {size.w > 0 && (
         <>
           <div className="remote-label" role="status" style={{ left: L.status.x * scale, top: (L.status.y - 14) * scale, width: L.status.w * scale, height: 28 * scale }}>

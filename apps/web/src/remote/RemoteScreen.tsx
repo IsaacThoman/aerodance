@@ -1,10 +1,10 @@
 import { useEffect, useRef } from 'react';
-import { useThree } from '@react-three/fiber';
 import { FONT, ICONS, drawDisc, drawGlassCircle, drawPill, drawTitle, ellipsize, text } from '../ui/draw.ts';
 import type { Circle, IconName } from '../ui/draw.ts';
-import useCanvasUI from '../ui/useCanvasUI.ts';
-import type { Widget } from '../ui/useCanvasUI.ts';
+import use2DCanvasUI from '../ui/use2DCanvasUI.ts';
+import type { Widget } from '../ui/use2DCanvasUI.ts';
 import { phoneDesign } from '../phone/layout.ts';
+import { PHONE_BACKGROUND } from '../phone/pageCanvas.tsx';
 import { remoteLayout } from './layout.ts';
 import type { RemoteButton } from './layout.ts';
 import { backAction, inApp, screenName } from './bridge.ts';
@@ -40,6 +40,9 @@ export const BACK_LABELS: Record<BackAction, { label: string; icon: IconName }> 
 export const statusLine = (page: GamePage, app = inApp()) => (app ? `On the TV · ${screenName(page)}` : 'Opens from the aerodance app');
 
 export interface RemoteScreenProps {
+  canvas: HTMLCanvasElement | null;
+  bufferWidth: number;
+  bufferHeight: number;
   /** The game's reported state, from the app. */
   page: GamePage;
   /** The remote is showing: false once the TV has gone, which lets go of a held arrow. */
@@ -95,10 +98,9 @@ function drawOK(g: CanvasRenderingContext2D, c: Circle, held: boolean) {
   shadowed(g, () => text(g, 'OK', c.x, c.y + 3, { size: Math.round(r * 0.5), weight: 800, align: 'center' }));
 }
 
-export default function RemoteScreen({ page, shown, onKey }: RemoteScreenProps) {
-  const gl = useThree((state) => state.gl);
-  const props = useRef({ page, shown, onKey });
-  props.current = { page, shown, onKey };
+export default function RemoteScreen({ canvas, bufferWidth, bufferHeight, page, shown, onKey }: RemoteScreenProps) {
+  const props = useRef({ canvas, page, shown, onKey });
+  props.current = { canvas, page, shown, onKey };
   const st = useRef<{ held: RemoteButton | null; timer: number; drawn: string; reported: string }>(
     { held: null, timer: 0, drawn: '', reported: '' }).current;
 
@@ -127,7 +129,12 @@ export default function RemoteScreen({ page, shown, onKey }: RemoteScreenProps) 
     };
   }, [st]);
 
-  const ui = useCanvasUI<RemoteWidget>({
+  const ui = use2DCanvasUI<RemoteWidget>({
+    canvas,
+    bufferWidth,
+    bufferHeight,
+    background: PHONE_BACKGROUND,
+    frameloop: 'demand',
     priority: 2,
     design: phoneDesign,
     // Every button acts on touch (a drag, in the canvas UI's terms) rather than on release.
@@ -149,10 +156,10 @@ export default function RemoteScreen({ page, shown, onKey }: RemoteScreenProps) 
       const back = backAction(p.page);
       const key = `${screen}|${back}|${st.held}`;
       if (key !== st.drawn) { st.drawn = key; s.invalidate(); }
-      const report = JSON.stringify([screen, back]);
-      if (report !== st.reported) {
+      const report = `${screen}|${back}`;
+      if (report !== st.reported && p.canvas) {
         st.reported = report;
-        Object.assign(gl.domElement.dataset, { remoteReady: 'true', remoteScreen: screen, remoteBack: back });
+        Object.assign(p.canvas.dataset, { remoteReady: 'true', remoteScreen: screen, remoteBack: back });
       }
     },
     draw: (g, s) => {

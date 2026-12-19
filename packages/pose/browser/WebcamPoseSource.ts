@@ -222,7 +222,10 @@ export class WebcamPoseSource {
   restarting = false;
   handModel: 'loading' | 'on' | 'unavailable' = 'loading';
   constructor({ mediaDevices = globalThis.navigator?.mediaDevices,
-    createWorker = () => new Worker(new URL('./pose.worker.ts', import.meta.url), { type: 'module' }),
+    createWorker = () => {
+      if (typeof __TVOS__ !== 'undefined' && __TVOS__) throw Error('Webcam pose worker is unavailable on Apple TV');
+      return new Worker(new URL('./pose.worker.ts', import.meta.url), { type: 'module' });
+    },
     createVideo = () => document.createElement('video'), createCanvas = () => document.createElement('canvas'),
     bitmap = picture => createImageBitmap(picture), now = () => performance.now(),
     assetUrl = () => new URL(`${import.meta.env?.BASE_URL || '/'}${ASSET_PATH}/`, location.origin).href,

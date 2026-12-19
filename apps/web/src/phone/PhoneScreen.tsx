@@ -1,17 +1,17 @@
 import { useEffect, useRef } from 'react';
-import { useThree } from '@react-three/fiber';
 import {
   FONT, ICONS, NAVY, drawGlassCircle, drawGlassPanel, drawPill, drawStatusDot, drawTitle, ellipsize, paragraph, roundRect, text,
 } from '../ui/draw.ts';
 import type { Rect } from '../ui/draw.ts';
-import useCanvasUI from '../ui/useCanvasUI.ts';
-import type { Widget } from '../ui/useCanvasUI.ts';
+import use2DCanvasUI from '../ui/use2DCanvasUI.ts';
+import type { Widget } from '../ui/use2DCanvasUI.ts';
 import { phoneDesign, phoneLayout } from './layout.ts';
 import type { PhoneLayout } from './layout.ts';
 import type { PhoneLink, PhoneLinkView } from './PhoneLink.ts';
+import { PHONE_BACKGROUND } from './pageCanvas.tsx';
 import { CODE_DIGITS, codeDigits } from '../../../../packages/pairing/signals.ts';
 import { drawWebcamPreview } from '../../../../packages/pose/browser/preview.ts';
-import type { WebcamStatus, WebcamView } from '../../../../packages/pose/browser/WebcamPoseSource.ts';
+import type { WebcamStatus } from '../../../../packages/pose/browser/WebcamPoseSource.ts';
 
 /**
  * The phone camera page, drawn in-engine like the game's menus:
@@ -31,9 +31,11 @@ import type { WebcamStatus, WebcamView } from '../../../../packages/pose/browser
  */
 
 export interface PhoneScreenProps {
+  canvas: HTMLCanvasElement | null;
+  bufferWidth: number;
+  bufferHeight: number;
   link: PhoneLink;
   view: PhoneLinkView;
-  camera: WebcamView;
   /** The screen is dimmed while the phone tracks. */
   dim: boolean;
   onDim: (dim: boolean) => void;
@@ -119,12 +121,21 @@ function drawHeader(g: CanvasRenderingContext2D, L: PhoneLayout, line: string, s
   shadowed(g, () => text(g, ellipsize(g, line, w - (tx - x) - (L.landscape ? 0 : 70)), tx, y, { size: 22, weight: 700, color: '#e6f8ff' }));
 }
 
-export default function PhoneScreen({ link, view, camera, dim, onDim, onCameraList }: PhoneScreenProps) {
-  const gl = useThree((state) => state.gl);
-  const props = useRef({ link, view, camera, dim, onDim, onCameraList });
-  props.current = { link, view, camera, dim, onDim, onCameraList };
-  const st = useRef({ typed: '', drawn: '', lastPreview: 0, reported: '' }).current;
+export default function PhoneScreen({ canvas, bufferWidth, bufferHeight, link, view, dim, onDim, onCameraList }: PhoneScreenProps) {
+  const props = useRef({ canvas, link, view, dim, onDim, onCameraList });
+  props.current = { canvas, link, view, dim, onDim, onCameraList };
+  const st = useRef({ typed: '', drawn: '', lastPreview: 0, lastDimMessage: 0, dimMessage: '', reported: '', labelKey: '', label: 'Camera' }).current;
   const layout = (s: { w: number; h: number }) => phoneLayout(s);
+  const cachedCameraLabel = (l: PhoneLink) => {
+    const cam = l.camera.view;
+    const chosen = l.chosenCamera();
+    const k = `${chosen}|${cam.cameras.length}|${cam.facing}`;
+    if (k !== st.labelKey) {
+      st.labelKey = k;
+      st.label = cameraLabel(l);
+    }
+    return st.label;
+  };
 
   const typeKey = (key: string) => {
     const p = props.current;
@@ -136,7 +147,12 @@ export default function PhoneScreen({ link, view, camera, dim, onDim, onCameraLi
     if (key !== 'join' && key !== 'delete' && st.typed.length === CODE_DIGITS) void p.link.join(st.typed);
   };
 
-  const ui = useCanvasUI<PhoneWidget>({
+  const ui = use2DCanvasUI<PhoneWidget>({
+    canvas,
+    bufferWidth,
+    bufferHeight,
+    background: PHONE_BACKGROUND,
+    frameloop: 'continuous',
     priority: 2,
     design: phoneDesign,
     keyNav: () => props.current.view.stage !== 'code',
@@ -158,13 +174,14 @@ export default function PhoneScreen({ link, view, camera, dim, onDim, onCameraLi
     onActivate: (wdg, s) => {
       const p = props.current;
       const { stage } = p.view;
+      const camera = p.link.camera.view;
       if (wdg.key) typeKey(wdg.key);
       else if (wdg.id === 'wake') p.onDim(false);
       else if (wdg.id === 'camera') p.onCameraList();
       else if (wdg.id === 'leave') { st.typed = ''; p.link.leave(); }
       else if (wdg.id === 'primary') {
         if (stage === 'linked') {
-          if (ACTIVE.includes(p.camera.status)) p.onDim(true);
+          if (ACTIVE.includes(camera.status)) p.onDim(true);
           else p.link.resume();
         } else { st.typed = ''; p.link.leave(); }
       }
@@ -181,9 +198,22 @@ export default function PhoneScreen({ link, view, camera, dim, onDim, onCameraLi
     },
     update: (_dt, s) => {
       const p = props.current;
-      const { view, camera } = p;
+      const { view } = p;
+      const camera = p.link.camera.view;
       if (view.stage !== 'code') st.typed = '';
-      const key = `${view.stage}|${view.message}|${view.error}|${view.playerCount}|${view.playing}|${camera.status}|${camera.message}|${camera.facing}|${camera.cameras.length}|${p.link.chosenCamera()}|${p.dim}|${st.typed}`;
+      // While dimmed, throttle poseHz-only message redraws to 0.5 Hz so dimming actually saves CPU/battery.
+      let shownMsg = camera.message;
+      if (view.stage === 'linked' && p.dim) {
+        if (s.time - st.lastDimMessage >= 2 || !st.dimMessage) {
+          st.dimMessage = camera.message;
+          st.lastDimMessage = s.time;
+        }
+        shownMsg = st.dimMessage;
+      } else {
+        st.dimMessage = '';
+      }
+      const chosen = cachedCameraLabel(p.link);
+      const key = `${view.stage}|${view.message}|${view.error}|${view.playerCount}|${view.playing}|${camera.status}|${shownMsg}|${camera.facing}|${camera.cameras.length}|${chosen}|${p.dim}|${st.typed}`;
       if (key !== st.drawn) { st.drawn = key; s.invalidate(); }
       // The camera's picture and skeletons, a few times a second.
       if (view.stage === 'linked' && !p.dim && p.link.camera.video && s.time - st.lastPreview > 1 / 15) {
@@ -191,19 +221,19 @@ export default function PhoneScreen({ link, view, camera, dim, onDim, onCameraLi
         s.invalidate();
       }
       const sending = p.link.sendingVideo;
-      const chosen = cameraLabel(p.link);
       // How the phone is linked: through the relay or over WebRTC.
       const transport = p.link.link ? 'relay' : p.link.peer ? 'webrtc' : '';
-      const report = JSON.stringify([view.stage, camera.status, chosen, p.dim, sending, transport]);
-      if (report !== st.reported) {
+      const report = `${view.stage}|${camera.status}|${chosen}|${p.dim}|${sending}|${transport}`;
+      if (report !== st.reported && p.canvas) {
         st.reported = report;
-        Object.assign(gl.domElement.dataset, { phoneStage: view.stage, phoneReady: 'true', phoneCameraStatus: camera.status, phoneCamera: chosen, phoneDim: String(p.dim),
+        Object.assign(p.canvas.dataset, { phoneStage: view.stage, phoneReady: 'true', phoneCameraStatus: camera.status, phoneCamera: chosen, phoneDim: String(p.dim),
           phoneVideo: String(sending), phoneTransport: transport });
       }
     },
     draw: (g, s) => {
       const p = props.current;
-      const { view, camera } = p;
+      const { view } = p;
+      const camera = p.link.camera.view;
       const L = layout(s);
       const h = s.hover;
       const press = (id: string) => s.press * (h[id] ?? 0);
@@ -271,7 +301,7 @@ export default function PhoneScreen({ link, view, camera, dim, onDim, onCameraLi
       g.strokeStyle = 'rgba(255, 255, 255, 0.75)';
       g.stroke();
 
-      drawCameraButton(g, L.camera, cameraLabel(p.link), h.camera ?? 0, press('camera'));
+      drawCameraButton(g, L.camera, cachedCameraLabel(p.link), h.camera ?? 0, press('camera'));
       g.font = `600 20px ${FONT}`;
       shadowed(g, () => paragraph(g, camera.message, L.message.x + 4, L.message.y, L.message.w - 8, { size: 20, lineH: 25, color: camera.status === 'error' ? '#ffb38a' : '#ffffff' }));
       const running = ACTIVE.includes(camera.status);
@@ -281,8 +311,8 @@ export default function PhoneScreen({ link, view, camera, dim, onDim, onCameraLi
     },
   });
 
-  // The page's state changes between frames too (a song starting, the camera stopping).
-  useEffect(() => { ui.invalidate(); }, [ui, view, camera, dim]);
+  // The page's state changes between frames too (a song starting, dim toggle).
+  useEffect(() => { ui.invalidate(); }, [ui, view, dim]);
 
   return null;
 }
