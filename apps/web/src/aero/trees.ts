@@ -156,15 +156,23 @@ export interface TreeLists {
 
 export interface Trees {
   /** Picks the trees to draw for this camera. */
-  update(camera: THREE.Camera): void;
-  /** Call before each render: a frame that draws the shadow map draws every tree as modelled. */
+  update(camera: THREE.Camera, frustum?: THREE.Frustum): void;
+  /** Call before each render: a frame that draws the shadow map draws the shadow-frustum trees as modelled. */
   beforeRender(renderer: THREE.WebGLRenderer): void;
 }
 
 /** Plants and instances every tree: city, lakeside, meadow groves and the countryside woods. */
-export function buildTrees(ctx: AeroContext, path: FlightPath, { city: TREES, district: DTREES }: TreeLists): Trees {
+export function buildTrees(ctx: AeroContext, path: FlightPath, { city: TREES, district: DTREES }: TreeLists, shadowLight?: THREE.DirectionalLight): Trees {
   const { root } = ctx;
   const { R, RI, rnd, pick, withRng } = ctx.random;
+  let shadowFrustum: THREE.Frustum | null = null;
+  if (shadowLight) {
+    shadowLight.updateMatrixWorld(true);
+    shadowLight.target.updateMatrixWorld(true);
+    shadowLight.shadow.camera.updateProjectionMatrix();
+    shadowLight.shadow.updateMatrices(shadowLight);
+    shadowFrustum = shadowLight.shadow.getFrustum();
+  }
   skipLeafRandom(ctx, 70 * 8); // Former leaf texture: eight draws for each painted leaf.
   const TREE_KINDS: Record<TreeKind, TreeVariant[]> = {
     round: [makeRound(ctx, 1.3), makeRound(ctx, 5.7), makeRound(ctx, 9.1)],
@@ -195,12 +203,13 @@ export function buildTrees(ctx: AeroContext, path: FlightPath, { city: TREES, di
   for (let i = 0; i < 120; i++) tree(rnd() < 0.5 ? R(-320, -230) : R(240, 360), R(300, 1100), R(2.8, 5.2), pick(['round', 'poplar', 'conifer'] as const));
   const trunkMat = new THREE.MeshLambertMaterial({ vertexColors: true });
   const canopyMat = new THREE.MeshLambertMaterial({ vertexColors: true });
-  // Two copies of every tree: `full`, as modelled, all of them, for the sun's shadow map (drawn
-  // only in a frame that renders it); and `lod`, culled and simplified by area (treeField.ts),
-  // drawn the rest of the time.
+  // Two copies: `full` holds only trees inside the sun's shadow frustum as modelled (drawn into
+  // the shadow map only; onAfterShadow hides it from the main pass); `lod` holds all trees,
+  // culled and simplified by area (treeField.ts), drawn for the main view and lake reflection.
   const full = new THREE.Group(), lod = new THREE.Group(), all = new THREE.Group();
   all.add(full, lod); root.add(all);
-  const batches: { v: TreeVariant; kind: TreeKind; trees: FieldTree[]; matrices: number[]; colors: number[] }[] = [];
+  const batches = new Map<string, { v: TreeVariant; kind: TreeKind; trees: FieldTree[]; matrices: number[]; colors: number[]; shadowMatrices: number[] }>();
+  const shadowSphere = new THREE.Sphere();
   function instanceTrees(list: TreeSpec[]) {
     const keep = list.filter((t) => t.y > 0 || path.clearOfPath(t.x, 2.2 * t.s, t.z, t.s * 2.6 + 9));
     const groups = new Map<string, { v: TreeVariant; kind: TreeKind; list: TreeSpec[] }>();
@@ -211,20 +220,24 @@ export function buildTrees(ctx: AeroContext, path: FlightPath, { city: TREES, di
       group.list.push(t);
     }
     const d = new THREE.Object3D();
-    for (const { v, kind, list: items } of groups.values()) {
-      const n = items.length;
-      const tm = new THREE.InstancedMesh(v.trunk[0], trunkMat, n), cm = new THREE.InstancedMesh(v.canopy[0], canopyMat, n);
-      const batch = { v, kind, trees: [] as FieldTree[], matrices: [] as number[], colors: [] as number[] };
-      items.forEach((t, i) => {
+    for (const [key, { v, kind, list: items }] of groups) {
+      let batch = batches.get(key);
+      if (!batch) batches.set(key, batch = { v, kind, trees: [], matrices: [], colors: [], shadowMatrices: [] });
+      for (const t of items) {
         const s = t.hidden ? 0 : t.s * KIND_SCALE[kind];
         d.position.set(t.x, t.y, t.z); d.rotation.set(R(-0.04, 0.04), R(0, TAU), R(-0.04, 0.04)); d.scale.set(s * R(0.9, 1.1), s * R(0.9, 1.15), s * R(0.9, 1.1)); d.updateMatrix();
-        tm.setMatrixAt(i, d.matrix); cm.setMatrixAt(i, d.matrix);
-        const tint = v.tint(); cm.setColorAt(i, tint);
+        const tint = v.tint();
         // Every model fits in a sphere of 3.6 m around (0, 3, 0) at scale 1 (1.15 with the stretch above).
-        if (s) { batch.trees.push({ x: t.x, y: t.y + 3 * s * 1.15, z: t.z, radius: 3.6 * s * 1.15 }); batch.matrices.push(...d.matrix.elements); batch.colors.push(tint.r, tint.g, tint.b); }
-      });
-      for (const m of [tm, cm]) { m.castShadow = true; m.receiveShadow = m !== tm; full.add(m); }
-      batches.push(batch);
+        if (s) {
+          const cy = t.y + 3 * s * 1.15, radius = 3.6 * s * 1.15;
+          batch.trees.push({ x: t.x, y: cy, z: t.z, radius });
+          batch.matrices.push(...d.matrix.elements);
+          batch.colors.push(tint.r, tint.g, tint.b);
+          shadowSphere.center.set(t.x, cy, t.z);
+          shadowSphere.radius = radius + 4;
+          if (!shadowFrustum || shadowFrustum.intersectsSphere(shadowSphere)) batch.shadowMatrices.push(...d.matrix.elements);
+        }
+      }
     }
   }
   instanceTrees(TREES);
@@ -276,6 +289,23 @@ export function buildTrees(ctx: AeroContext, path: FlightPath, { city: TREES, di
     instanceTrees(FTREES);
   });
 
+  const batchList = [...batches.values()];
+  for (const { v, shadowMatrices } of batchList) {
+    const n = shadowMatrices.length / 16;
+    if (!n) continue;
+    const tm = new THREE.InstancedMesh(v.trunk[0], trunkMat, n);
+    const cm = new THREE.InstancedMesh(v.canopy[0], trunkMat, n);
+    (tm.instanceMatrix.array as Float32Array).set(shadowMatrices);
+    (cm.instanceMatrix.array as Float32Array).set(shadowMatrices);
+    for (const m of [tm, cm]) {
+      m.castShadow = true;
+      m.frustumCulled = false;
+      m.onAfterShadow = () => { m.layers.disableAll(); };
+      full.add(m);
+    }
+  }
+  full.visible = false;
+
   // The culled, simplified copy. Close up, trunk and canopy as modelled; further away, one
   // coarser mesh with both (the trunk untinted); furthest, one mesh per kind of tree, since
   // the variants can't be told apart there.
@@ -305,19 +335,23 @@ export function buildTrees(ctx: AeroContext, path: FlightPath, { city: TREES, di
   };
   const mesh = (g: THREE.BufferGeometry, mat: THREE.Material, n: number, tinted: boolean) => {
     const m = new THREE.InstancedMesh(g, mat, n);
-    if (tinted) m.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(n * 3), 3);
+    m.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    if (tinted) {
+      m.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(n * 3), 3);
+      m.instanceColor.setUsage(THREE.DynamicDrawUsage);
+    }
     m.receiveShadow = tinted;
     lod.add(m);
     return m;
   };
   const furthest = new Map<TreeKind, THREE.InstancedMesh>();
-  for (const kind of new Set(batches.map((b) => b.kind))) {
-    const v = TREE_KINDS[kind][0], n = batches.filter((b) => b.kind === kind).reduce((sum, b) => sum + b.trees.length, 0);
+  for (const kind of new Set(batchList.map((b) => b.kind))) {
+    const v = TREE_KINDS[kind][0], n = batchList.filter((b) => b.kind === kind).reduce((sum, b) => sum + b.trees.length, 0);
     furthest.set(kind, mesh(coarseGeo(v.trunk[2], v.canopy[2]), coarseMat, n, true));
   }
-  for (const { v, kind, trees, matrices, colors } of batches) {
+  for (const { v, kind, trees, matrices, colors } of batchList) {
     const n = trees.length, far = furthest.get(kind);
-    if (!far) continue;
+    if (!n || !far) continue;
     field.add({
       trees, matrices: Float32Array.from(matrices), colors: Float32Array.from(colors),
       levels: [
@@ -332,11 +366,12 @@ export function buildTrees(ctx: AeroContext, path: FlightPath, { city: TREES, di
 
   return {
     /** Picks the trees to draw for this camera. */
-    update(camera: THREE.Camera) { field.update(camera); },
-    /** Before rendering: all trees, as modelled, while the shadow map is being drawn. */
+    update(camera: THREE.Camera, frustum?: THREE.Frustum) { field.update(camera, frustum); },
+    /** Before rendering: shadow-frustum trees cast shadows on the shadow-map frame only. */
     beforeRender(renderer: THREE.WebGLRenderer) {
       const shadows = renderer.shadowMap.enabled && renderer.shadowMap.needsUpdate;
-      full.visible = shadows; lod.visible = !shadows;
+      full.visible = shadows;
+      if (shadows) for (const m of full.children) m.layers.set(0);
     },
   };
 }

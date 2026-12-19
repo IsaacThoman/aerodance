@@ -10,10 +10,24 @@ import { TAU, canvas2d, col } from './util.ts';
 /** Small tiling ripple normal map for the park ponds. */
 function waterNormal(ctx: AeroContext) {
   const S = 256, { c, g } = canvas2d(S, S), im = g.createImageData(S, S), a = TAU / S;
-  const H = (x: number, y: number) => Math.sin(x * a * 3 + y * a * 2) * 0.5 + Math.sin(x * a * 7 - y * a * 5) * 0.3 + Math.sin(x * a * 13 + y * a * 11) * 0.15 + Math.sin(-x * a * 4 + y * a * 9) * 0.25 + Math.sin(x * a * 21 - y * a * 17) * 0.06;
-  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
-    const nx = -(H(x + 1, y) - H(x - 1, y)) * 5, ny = -(H(x, y + 1) - H(x, y - 1)) * 5, nz = 1, l = Math.hypot(nx, ny, nz), i = (y * S + x) * 4;
-    im.data[i] = (nx / l * 0.5 + 0.5) * 255; im.data[i + 1] = (ny / l * 0.5 + 0.5) * 255; im.data[i + 2] = (nz / l * 0.5 + 0.5) * 255; im.data[i + 3] = 255;
+  const waves: readonly [kx: number, ky: number, amp: number][] = [[3, 2, 0.5], [7, -5, 0.3], [13, 11, 0.15], [-4, 9, 0.25], [21, -17, 0.06]];
+  const h = new Float64Array(S * S), sx = new Float64Array(S), cx = new Float64Array(S);
+  for (const [kx, ky, amp] of waves) {
+    for (let x = 0; x < S; x++) { const t = x * a * kx; sx[x] = Math.sin(t); cx[x] = Math.cos(t); }
+    for (let y = 0; y < S; y++) {
+      const t = y * a * ky, sy = Math.sin(t), cy = Math.cos(t), row = y * S;
+      for (let x = 0; x < S; x++) h[row + x] += (sx[x] * cy + cx[x] * sy) * amp;
+    }
+  }
+  const mask = S - 1;
+  for (let y = 0; y < S; y++) {
+    const row = y * S, ym = ((y - 1) & mask) * S, yp = ((y + 1) & mask) * S;
+    for (let x = 0; x < S; x++) {
+      const nx = -(h[row + ((x + 1) & mask)] - h[row + ((x - 1) & mask)]) * 5;
+      const ny = -(h[yp + x] - h[ym + x]) * 5;
+      const l = Math.hypot(nx, ny, 1), i = (row + x) * 4;
+      im.data[i] = (nx / l * 0.5 + 0.5) * 255; im.data[i + 1] = (ny / l * 0.5 + 0.5) * 255; im.data[i + 2] = (1 / l * 0.5 + 0.5) * 255; im.data[i + 3] = 255;
+    }
   }
   g.putImageData(im, 0, 0);
   return ctx.tex(c, true, false);
@@ -141,6 +155,8 @@ function buildBoats(ctx: AeroContext, glassMat: THREE.Material) {
 
 export interface Lake {
   update(t: number, dt: number, camera: THREE.Camera): void;
+  /** The reflective water mesh (hidden during its own reflection pass and probe compile). */
+  readonly water: THREE.Object3D;
   /** Diagnostics: false stops the reflection pass (the water keeps its last reflection). */
   reflect: boolean;
   /** Left out of the reflection (small things the rippled water blurs away anyway). */
@@ -169,18 +185,23 @@ export function buildLake(ctx: AeroContext, wNorm: THREE.Texture, glassMat: THRE
   // Skip the reflection pass while the drone is down in the meadow, where the lake is hidden.
   const reflect = water.onBeforeRender;
   const refresh = new ReflectionRefresh(REFLECTION_FPS);
+  const hidden: THREE.Object3D[] = [];
   let elapsed = 0;
   water.onBeforeRender = (r, sc, cam, geo, mat, group) => {
     if (lake.reflect && (cam.position.z < 280 || cam.position.y > 60) && refresh.shouldRefresh(elapsed, cam)) {
-      const shown = lake.unreflected.filter((o) => o.visible);
-      for (const o of shown) o.visible = false;
+      hidden.length = 0;
+      for (let i = 0; i < lake.unreflected.length; i++) {
+        const o = lake.unreflected[i];
+        if (o.visible) { o.visible = false; hidden.push(o); }
+      }
       // The outer render just updated these matrices. Water moves only its mirror camera;
       // the nested scene render can reuse the world matrices, including moving objects.
       const auto = sc.matrixWorldAutoUpdate;
       sc.matrixWorldAutoUpdate = false;
       try { reflect.call(water, r, sc, cam, geo, mat, group); } finally {
         sc.matrixWorldAutoUpdate = auto;
-        for (const o of shown) o.visible = true;
+        for (let i = 0; i < hidden.length; i++) hidden[i].visible = true;
+        hidden.length = 0;
       }
     }
   };
@@ -190,6 +211,7 @@ export function buildLake(ctx: AeroContext, wNorm: THREE.Texture, glassMat: THRE
   const boatMatrices = BOATS.map(() => new THREE.Matrix4()), d = new THREE.Object3D(), m = new THREE.Matrix4();
 
   const lake: Lake = {
+    water,
     reflect: true,
     unreflected: [],
     update(t, dt, camera) {

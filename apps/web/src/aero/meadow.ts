@@ -46,7 +46,7 @@ export function buildMeadowGrass(ctx: AeroContext, path: FlightPath) {
   const a = col('#2c7a1a'), b = col('#5ec12d'), c = col('#c8f06a');
   const N = 120000, rows = Math.ceil(N / BLADES_PER_ROW);
   const data = new Float32Array(BLADES_PER_ROW * 4 * rows * 4);
-  const d = new THREE.Object3D(), cc = new THREE.Color(), cells = new Map<string, number[]>();
+  const d = new THREE.Object3D(), cc = new THREE.Color(), cells = new Map<number, number[]>();
   for (let i = 0; i < N; i++) {
     let x: number, z: number; if (rnd() < 0.72) [x, z] = path.nearMeadow(26); else { x = R(-260, 320); z = R(270, 1000); }
     d.position.set(x, 0, z); d.rotation.set(R(-0.2, 0.2), R(0, TAU), R(-0.2, 0.2)); d.scale.set(R(0.8, 1.7), R(0.45, 1.35), 1); d.updateMatrix();
@@ -56,7 +56,7 @@ export function buildMeadowGrass(ctx: AeroContext, path: FlightPath) {
     data[o + 4] = m[4]; data[o + 5] = m[5]; data[o + 6] = m[6]; data[o + 7] = m[13];
     data[o + 8] = m[8]; data[o + 9] = m[9]; data[o + 10] = m[10]; data[o + 11] = m[14];
     data[o + 12] = cc.r; data[o + 13] = cc.g; data[o + 14] = cc.b;
-    const key = `${Math.floor(x / 100)},${Math.floor(z / 100)}`;
+    const key = (Math.floor(x / 100) + 512) * 1024 + (Math.floor(z / 100) + 512);
     let list = cells.get(key);
     if (!list) cells.set(key, list = []);
     list.push(i);
@@ -292,8 +292,10 @@ export function buildSparkles(ctx: AeroContext, path: FlightPath) {
     const n = 500, a: number[] = [];
     for (let i = 0; i < n; i++) { const [x, z] = path.nearMeadow(16); a.push(x, R(0.3, 5), z); }
     const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(a, 3));
+    geo.computeBoundingSphere();
+    if (geo.boundingSphere) geo.boundingSphere.radius += 1;
     const m = new THREE.PointsMaterial({ map: t, size: 0.55, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, color: col(k ? '#d8ffe9' : '#fff7cf') });
-    const p = new THREE.Points(geo, m); p.frustumCulled = false; ctx.root.add(p); SPK.push(m);
+    const p = new THREE.Points(geo, m); ctx.root.add(p); SPK.push(m);
   }
   return {
     update(t: number) { SPK[0].opacity = 0.5 + 0.5 * Math.sin(t * 2.3); SPK[1].opacity = 0.5 + 0.5 * Math.sin(t * 2.3 + Math.PI); },
