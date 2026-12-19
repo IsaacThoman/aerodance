@@ -20,8 +20,15 @@
 #import <CoreMotion/CoreMotion.h>
 #import <Network/Network.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <errno.h>
+#import <fcntl.h>
+#import <sys/stat.h>
+#import <unistd.h>
 #ifdef AERODANCE_DEV
 #import <notify.h>
+#define DevLog(...) NSLog(__VA_ARGS__)
+#else
+#define DevLog(...) ((void)0)
 #endif
 
 static NSString *const GameHostChanged = @"GameHostChanged";
@@ -93,25 +100,47 @@ static NSString *JSON(id object) {
 
 #pragma mark - Saved scores and settings
 
-// A copy of the page's aerodance* localStorage keys, in case WebKit clears the page's website
-// data; inject.js puts back keys the page has lost. Per port, like the page's own storage.
+// A copy of the page's aerodance* localStorage keys (excluding the recomputable base64 song
+// metadata cache), in case WebKit clears the page's website data; inject.js puts back keys the
+// page has lost. Per port, like the page's own storage.
+static NSString *const ExcludedStorageKey = @"aerodance-app-songs";
 static NSString *SavedStorageKey(void) { return [@"localStorage 127.0.0.1:" stringByAppendingString:Port()]; }
+
+static BOOL IsMirroredStorageKey(id key) {
+  return [key isKindOfClass:NSString.class] && [key hasPrefix:@"aerodance"] && ![key isEqualToString:ExcludedStorageKey];
+}
 
 static NSDictionary<NSString *, NSString *> *SavedStorage(void) {
   NSDictionary *saved = [NSUserDefaults.standardUserDefaults dictionaryForKey:SavedStorageKey()];
-  return saved ?: @{};
+  if (!saved) return @{};
+  // Prune the large song-ZIP metadata cache if an older app version saved it here.
+  if (saved[ExcludedStorageKey]) {
+    NSMutableDictionary *pruned = [saved mutableCopy];
+    [pruned removeObjectForKey:ExcludedStorageKey];
+    [NSUserDefaults.standardUserDefaults setObject:pruned forKey:SavedStorageKey()];
+    return pruned;
+  }
+  return saved;
 }
 
 // Applies changes from the page: a string sets a key, null removes it. Returns whether anything changed.
 static BOOL SaveStorage(NSDictionary *changes) {
-  NSMutableDictionary *saved = [SavedStorage() mutableCopy];
+  NSDictionary<NSString *, NSString *> *current = SavedStorage();
+  NSMutableDictionary *saved = nil;
   for (NSString *key in changes) {
-    if (![key isKindOfClass:NSString.class] || ![key hasPrefix:@"aerodance"]) continue;
+    if (!IsMirroredStorageKey(key)) continue;
     id value = changes[key];
-    if ([value isKindOfClass:NSString.class]) saved[key] = value;
-    else if (value == NSNull.null) [saved removeObjectForKey:key];
+    if ([value isKindOfClass:NSString.class]) {
+      if ([current[key] isEqual:value]) continue;
+      if (!saved) saved = [current mutableCopy];
+      saved[key] = value;
+    } else if (value == NSNull.null) {
+      if (!current[key]) continue;
+      if (!saved) saved = [current mutableCopy];
+      [saved removeObjectForKey:key];
+    }
   }
-  if ([saved isEqualToDictionary:SavedStorage()]) return NO;
+  if (!saved) return NO;
   [NSUserDefaults.standardUserDefaults setObject:saved forKey:SavedStorageKey()];
   return YES;
 }
@@ -124,55 +153,254 @@ static NSString *MimeType(NSString *ext) {
   dispatch_once(&once, ^{
     types = @{ @"html": @"text/html; charset=utf-8", @"js": @"text/javascript", @"mjs": @"text/javascript",
                @"css": @"text/css", @"json": @"application/json", @"webmanifest": @"application/manifest+json",
-               @"wasm": @"application/wasm", @"png": @"image/png", @"jpg": @"image/jpeg", @"svg": @"image/svg+xml",
-               @"webp": @"image/webp", @"ktx2": @"image/ktx2", @"glb": @"model/gltf-binary", @"mp3": @"audio/mpeg",
-               @"m4a": @"audio/mp4", @"ogg": @"audio/ogg", @"wav": @"audio/wav", @"woff2": @"font/woff2", @"woff": @"font/woff",
+               @"wasm": @"application/wasm", @"png": @"image/png", @"jpg": @"image/jpeg", @"jpeg": @"image/jpeg",
+               @"svg": @"image/svg+xml", @"webp": @"image/webp", @"ico": @"image/x-icon", @"ktx2": @"image/ktx2",
+               @"glb": @"model/gltf-binary", @"mp3": @"audio/mpeg", @"m4a": @"audio/mp4", @"ogg": @"audio/ogg",
+               @"wav": @"audio/wav", @"mp4": @"video/mp4", @"webm": @"video/webm", @"woff2": @"font/woff2",
+               @"woff": @"font/woff", @"ttf": @"font/ttf", @"zip": @"application/zip",
                @"task": @"application/octet-stream" };
   });
   return types[ext.lowercaseString] ?: @"application/octet-stream";
 }
 
-// length is the Content-Length; body is what follows the headers, nil for HEAD, whose headers
-// describe the GET response.
-static void Respond(nw_connection_t c, int status, NSString *reason, NSString *headers, NSUInteger length, NSData *body) {
-  NSString *head = [NSString stringWithFormat:@"HTTP/1.1 %d %@\r\n%@Content-Length: %lu\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
-                    status, reason, headers, (unsigned long)length];
-  NSData *prefix = [head dataUsingEncoding:NSUTF8StringEncoding];
-  dispatch_data_t d = dispatch_data_create(prefix.bytes, prefix.length, nil, ^{ (void)prefix; });
-  // The body goes out as it is (files are memory-mapped), without being copied after the headers.
-  if (body.length) d = dispatch_data_create_concat(d, dispatch_data_create(body.bytes, body.length, nil, ^{ (void)body; }));
-  nw_connection_send(c, d, NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT, true, ^(nw_error_t error) { nw_connection_cancel(c); });
-}
-
-// A file, or the one byte range ("bytes=a-b") asked for, which WebKit's media loading asks for.
-static void SendFile(nw_connection_t c, NSString *file, NSArray<NSString *> *lines, BOOL isHead) {
-  void (^reply)(int, NSString *, NSString *, NSData *) = ^(int status, NSString *reason, NSString *headers, NSData *body) {
-    Respond(c, status, reason, headers, body.length, isHead ? nil : body);
-  };
-  NSData *body = [NSData dataWithContentsOfFile:file options:NSDataReadingMappedIfSafe error:nil] ?: [NSData data];
-  NSString *type = [NSString stringWithFormat:@"Content-Type: %@\r\nAccept-Ranges: bytes\r\n", MimeType(file.pathExtension)];
-  for (NSString *line in lines) {
-    if (![line.lowercaseString hasPrefix:@"range: bytes="]) continue;
-    NSArray<NSString *> *ab = [[line substringFromIndex:13] componentsSeparatedByString:@"-"];
-    NSUInteger len = body.length, a = ab[0].length ? (NSUInteger)ab[0].longLongValue : 0;
-    NSUInteger b = ab.count > 1 && ab[1].length ? MIN((NSUInteger)ab[1].longLongValue, len - 1) : len - 1;
-    if (!ab[0].length && ab.count > 1) { a = len - MIN((NSUInteger)ab[1].longLongValue, len); b = len - 1; }  // "bytes=-n"
-    if (len == 0 || a > b || a >= len) {
-      reply(416, @"Range Not Satisfiable", [NSString stringWithFormat:@"Content-Range: bytes */%lu\r\n", (unsigned long)len], [NSData data]); return;
-    }
-    NSString *range = [NSString stringWithFormat:@"%@Content-Range: bytes %lu-%lu/%lu\r\n", type, (unsigned long)a, (unsigned long)b, (unsigned long)len];
-    Respond(c, 206, @"Partial Content", range, b - a + 1, isHead ? nil : [body subdataWithRange:NSMakeRange(a, b - a + 1)]);
-    return;
-  }
-  reply(200, @"OK", type, body);
+static NSData *HeaderSeparator(void) {
+  static NSData *sep;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ sep = [NSData dataWithBytes:"\r\n\r\n" length:4]; });
+  return sep;
 }
 
 static NSString *Header(NSArray<NSString *> *lines, NSString *name) {
-  NSString *prefix = [name.lowercaseString stringByAppendingString:@":"];
-  for (NSString *line in lines) {
-    if ([line.lowercaseString hasPrefix:prefix]) return [[line substringFromIndex:prefix.length] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+  NSString *prefix = [name stringByAppendingString:@":"];
+  NSUInteger len = prefix.length;
+  for (NSUInteger i = 1; i < lines.count; i++) {
+    NSString *line = lines[i];
+    if (line.length >= len && [line compare:prefix options:NSCaseInsensitiveSearch range:NSMakeRange(0, len)] == NSOrderedSame) {
+      return [[line substringFromIndex:len] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    }
   }
   return nil;
+}
+
+static BOOL WantsKeepAlive(NSArray<NSString *> *parts, NSArray<NSString *> *lines) {
+  NSString *conn = Header(lines, @"connection").lowercaseString;
+  BOOL sawKeepAlive = NO;
+  if (conn) {
+    for (NSString *token in [conn componentsSeparatedByString:@","]) {
+      NSString *trimmed = [token stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+      if ([trimmed isEqual:@"close"]) return NO;
+      if ([trimmed isEqual:@"keep-alive"]) sawKeepAlive = YES;
+    }
+  }
+  NSString *cl = Header(lines, @"content-length");
+  if ((cl.length && cl.longLongValue != 0) || Header(lines, @"transfer-encoding").length) return NO;
+  NSString *version = parts.count >= 3 ? parts[2].uppercaseString : @"HTTP/1.0";
+  return [version isEqual:@"HTTP/1.1"] ? YES : sawKeepAlive;
+}
+
+static NSString *CacheControlForPath(NSString *path) {
+  if ([path hasPrefix:@"/app/"]) return @"no-store";
+  NSString *ext = path.pathExtension.lowercaseString;
+  NSString *name = path.lastPathComponent.lowercaseString;
+  if ([ext isEqual:@"html"] || [name isEqual:@"manifest.json"] || [path isEqual:@"/app.json"]) return @"no-cache";
+  static NSSet<NSString *> *immutableExts;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ immutableExts = [NSSet setWithArray:@[@"wasm", @"task", @"glb", @"woff2", @"ttf"]]; });
+  if ([path hasPrefix:@"/assets/"] || [path hasPrefix:@"/pose-assets/"] || [immutableExts containsObject:ext]) {
+    return @"public, max-age=31536000, immutable";
+  }
+  return @"no-cache";
+}
+
+// length is the Content-Length; body is what follows the headers, nil for HEAD or empty bodies.
+// When keepAliveNext is non-nil, keeps the TCP connection open for the next HTTP/1.1 request.
+static void RespondData(nw_connection_t c, int status, NSString *reason, NSString *headers,
+                        NSString *cacheControl, unsigned long long length, dispatch_data_t body,
+                        void (^keepAliveNext)(void)) {
+  NSString *head = [NSString stringWithFormat:@"HTTP/1.1 %d %@\r\n%@Content-Length: %llu\r\nCache-Control: %@\r\nConnection: %@\r\n\r\n",
+                    status, reason, headers, length, cacheControl, keepAliveNext ? @"keep-alive" : @"close"];
+  NSData *prefix = [head dataUsingEncoding:NSUTF8StringEncoding];
+  dispatch_data_t d = dispatch_data_create(prefix.bytes, prefix.length, nil, ^{ (void)prefix; });
+  if (body) d = dispatch_data_create_concat(d, body);
+  nw_connection_send(c, d, NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT, true, ^(nw_error_t error) {
+    if (!error && keepAliveNext) keepAliveNext();
+    else nw_connection_cancel(c);
+  });
+}
+
+static void Respond(nw_connection_t c, int status, NSString *reason, NSString *headers,
+                    NSString *cacheControl, unsigned long long length, NSData *body,
+                    void (^keepAliveNext)(void)) {
+  // The body goes out as it is (files are memory-mapped), without being copied after the headers.
+  dispatch_data_t bodyData = body.length ? dispatch_data_create(body.bytes, body.length, nil, ^{ (void)body; }) : nil;
+  RespondData(c, status, reason, headers, cacheControl, length, bodyData, keepAliveNext);
+}
+
+typedef NS_ENUM(NSInteger, ByteRangeResult) { ByteRangeNone, ByteRangeValid, ByteRangeUnsatisfiable };
+
+static ByteRangeResult ParseByteRange(NSArray<NSString *> *lines, unsigned long long len, unsigned long long *outA, unsigned long long *outB) {
+  NSString *value = Header(lines, @"range");
+  if (!value || ![value.lowercaseString hasPrefix:@"bytes="]) return ByteRangeNone;
+  if (len == 0) return ByteRangeUnsatisfiable;
+  NSArray<NSString *> *ab = [[value substringFromIndex:6] componentsSeparatedByString:@"-"];
+  if (ab.count != 2) return ByteRangeUnsatisfiable;
+  NSString *startStr = [ab[0] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+  NSString *endStr = [ab[1] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+  if (!startStr.length && !endStr.length) return ByteRangeUnsatisfiable;
+  unsigned long long a = 0, b = len - 1;
+  if (!startStr.length) {
+    long long rawSuffix = endStr.longLongValue;
+    if (rawSuffix <= 0) return ByteRangeUnsatisfiable;
+    unsigned long long suffix = (unsigned long long)rawSuffix;
+    a = len - MIN(suffix, len);
+    b = len - 1;
+  } else {
+    long long rawA = startStr.longLongValue;
+    if (rawA < 0) return ByteRangeUnsatisfiable;
+    a = (unsigned long long)rawA;
+    if (endStr.length) {
+      long long rawB = endStr.longLongValue;
+      if (rawB < 0) return ByteRangeUnsatisfiable;
+      b = MIN((unsigned long long)rawB, len - 1);
+    }
+  }
+  if (a > b || a >= len) return ByteRangeUnsatisfiable;
+  *outA = a;
+  *outB = b;
+  return ByteRangeValid;
+}
+
+// A bundled file, or the one byte range ("bytes=a-b") asked for, which WebKit's media loading asks for.
+static void SendFile(nw_connection_t c, NSString *file, NSArray<NSString *> *lines, BOOL isHead,
+                     NSString *cacheControl, void (^keepAliveNext)(void)) {
+  NSData *body = [NSData dataWithContentsOfFile:file options:NSDataReadingMappedIfSafe error:nil] ?: [NSData data];
+  NSString *type = [NSString stringWithFormat:@"Content-Type: %@\r\nAccept-Ranges: bytes\r\n", MimeType(file.pathExtension)];
+  unsigned long long a = 0, b = 0;
+  ByteRangeResult rangeResult = ParseByteRange(lines, body.length, &a, &b);
+  if (rangeResult == ByteRangeUnsatisfiable) {
+    Respond(c, 416, @"Range Not Satisfiable", [NSString stringWithFormat:@"Content-Range: bytes */%lu\r\n", (unsigned long)body.length], cacheControl, 0, nil, nil);
+    return;
+  }
+  if (rangeResult == ByteRangeValid) {
+    unsigned long long sliceLen = b - a + 1;
+    NSString *range = [NSString stringWithFormat:@"%@Content-Range: bytes %llu-%llu/%lu\r\n", type, a, b, (unsigned long)body.length];
+    dispatch_data_t slice = isHead ? nil : dispatch_data_create((const uint8_t *)body.bytes + a, (size_t)sliceLen, nil, ^{ (void)body; });
+    RespondData(c, 206, @"Partial Content", range, cacheControl, sliceLen, slice, keepAliveNext);
+    return;
+  }
+  Respond(c, 200, @"OK", type, cacheControl, body.length, isHead ? nil : body, keepAliveNext);
+}
+
+static const size_t StreamChunkBytes = 256 * 1024;
+
+// Streams the remaining bytes of an open file descriptor in paced chunks, closing fd when done.
+static void StreamNextChunk(nw_connection_t c, int fd, unsigned long long offset, unsigned long long left,
+                            void (^keepAliveNext)(void)) {
+  if (left == 0) {
+    close(fd);
+    if (keepAliveNext) keepAliveNext();
+    else nw_connection_cancel(c);
+    return;
+  }
+  size_t want = (size_t)MIN(left, (unsigned long long)StreamChunkBytes);
+  uint8_t *buf = malloc(want);
+  if (!buf) {
+    close(fd);
+    nw_connection_cancel(c);
+    return;
+  }
+  ssize_t got;
+  do { got = pread(fd, buf, want, (off_t)offset); } while (got < 0 && errno == EINTR);
+  if (got <= 0) {
+    free(buf);
+    close(fd);
+    nw_connection_cancel(c);
+    return;
+  }
+  unsigned long long nextOffset = offset + (unsigned long long)got;
+  unsigned long long nextLeft = left - (unsigned long long)got;
+  bool isLast = (nextLeft == 0);
+  dispatch_data_t chunk = dispatch_data_create(buf, (size_t)got, nil, DISPATCH_DATA_DESTRUCTOR_FREE);
+  nw_connection_send(c, chunk, NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT, isLast, ^(nw_error_t error) {
+    if (error) {
+      close(fd);
+      nw_connection_cancel(c);
+    } else if (isLast) {
+      close(fd);
+      if (keepAliveNext) keepAliveNext();
+      else nw_connection_cancel(c);
+    } else {
+      StreamNextChunk(c, fd, nextOffset, nextLeft, keepAliveNext);
+    }
+  });
+}
+
+// Streams user-mutable song ZIPs (/app/songs/, /app/incoming/) in 256 KB chunks via pread instead
+// of mmap, avoiding SIGBUS on external edits/truncation and memory spikes on 100–200 MB bundles.
+static void StreamFile(nw_connection_t c, NSString *file, NSArray<NSString *> *lines, BOOL isHead,
+                       NSString *cacheControl, void (^keepAliveNext)(void)) {
+  int fd = open(file.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
+  struct stat st;
+  if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (fd >= 0) close(fd);
+    Respond(c, 404, @"Not Found", @"", cacheControl, 0, nil, nil);
+    return;
+  }
+  unsigned long long len = (unsigned long long)st.st_size;
+  NSString *type = [NSString stringWithFormat:@"Content-Type: %@\r\nAccept-Ranges: bytes\r\n", MimeType(file.pathExtension)];
+  unsigned long long a = 0, b = len > 0 ? len - 1 : 0;
+  ByteRangeResult rangeResult = ParseByteRange(lines, len, &a, &b);
+  if (rangeResult == ByteRangeUnsatisfiable) {
+    close(fd);
+    Respond(c, 416, @"Range Not Satisfiable", [NSString stringWithFormat:@"Content-Range: bytes */%llu\r\n", len], cacheControl, 0, nil, nil);
+    return;
+  }
+  int status = rangeResult == ByteRangeValid ? 206 : 200;
+  NSString *reason = rangeResult == ByteRangeValid ? @"Partial Content" : @"OK";
+  unsigned long long sendLen = rangeResult == ByteRangeValid ? (b - a + 1) : len;
+  NSString *headers = rangeResult == ByteRangeValid
+    ? [NSString stringWithFormat:@"%@Content-Range: bytes %llu-%llu/%llu\r\n", type, a, b, len]
+    : type;
+  if (isHead || sendLen == 0) {
+    close(fd);
+    RespondData(c, status, reason, headers, cacheControl, sendLen, nil, keepAliveNext);
+    return;
+  }
+  size_t want = (size_t)MIN(sendLen, (unsigned long long)StreamChunkBytes);
+  uint8_t *buf = malloc(want);
+  if (!buf) {
+    close(fd);
+    Respond(c, 500, @"Internal Server Error", @"", cacheControl, 0, nil, nil);
+    return;
+  }
+  ssize_t got;
+  do { got = pread(fd, buf, want, (off_t)a); } while (got < 0 && errno == EINTR);
+  if (got <= 0) {
+    free(buf);
+    close(fd);
+    Respond(c, 500, @"Internal Server Error", @"", cacheControl, 0, nil, nil);
+    return;
+  }
+  unsigned long long nextOffset = a + (unsigned long long)got;
+  unsigned long long nextLeft = sendLen - (unsigned long long)got;
+  bool isLast = (nextLeft == 0);
+  NSString *head = [NSString stringWithFormat:@"HTTP/1.1 %d %@\r\n%@Content-Length: %llu\r\nCache-Control: %@\r\nConnection: %@\r\n\r\n",
+                    status, reason, headers, sendLen, cacheControl, keepAliveNext ? @"keep-alive" : @"close"];
+  NSData *prefix = [head dataUsingEncoding:NSUTF8StringEncoding];
+  dispatch_data_t d = dispatch_data_create(prefix.bytes, prefix.length, nil, ^{ (void)prefix; });
+  d = dispatch_data_create_concat(d, dispatch_data_create(buf, (size_t)got, nil, DISPATCH_DATA_DESTRUCTOR_FREE));
+  nw_connection_send(c, d, NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT, isLast, ^(nw_error_t error) {
+    if (error) {
+      close(fd);
+      nw_connection_cancel(c);
+    } else if (isLast) {
+      close(fd);
+      if (keepAliveNext) keepAliveNext();
+      else nw_connection_cancel(c);
+    } else {
+      StreamNextChunk(c, fd, nextOffset, nextLeft, keepAliveNext);
+    }
+  });
 }
 
 #pragma mark Imported songs
@@ -257,31 +485,54 @@ static void ReceiveBody(nw_connection_t c, NSFileHandle *out, unsigned long long
   });
 }
 
+// Atomically moves leftover temp folders aside (O(1) rename so new work can't race with cleanup)
+// and deletes them off the main thread.
+static void CleanupTempFoldersInBackground(void) {
+  NSMutableArray<NSString *> *trashPaths = [NSMutableArray array];
+  for (NSString *path in @[IncomingFolder(), UploadsFolder()]) {
+    NSString *trash = [NSString stringWithFormat:@"%@.trash-%@", path, NSUUID.UUID.UUIDString];
+    if (rename(path.fileSystemRepresentation, trash.fileSystemRepresentation) == 0) {
+      [trashPaths addObject:trash];
+    }
+  }
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    NSFileManager *fm = [NSFileManager new];
+    for (NSString *trash in trashPaths) [fm removeItemAtPath:trash error:nil];
+    NSString *tmp = NSTemporaryDirectory();
+    for (NSString *entry in [fm contentsOfDirectoryAtPath:tmp error:nil]) {
+      if ([entry hasPrefix:@"incoming.trash-"] || [entry hasPrefix:@"uploads.trash-"]) {
+        [fm removeItemAtPath:[tmp stringByAppendingPathComponent:entry] error:nil];
+      }
+    }
+  });
+}
+
 // PUT /app/songs/<name>: the body goes to a file of its own, which then takes the name at once
 // (rename), so the folder never holds half a ZIP.
 static void SaveSong(nw_connection_t c, NSString *name, NSArray<NSString *> *lines, NSData *start) {
+  NSString *cacheControl = @"no-store";
   NSString *length = Header(lines, @"content-length");
   unsigned long long size = length.longLongValue;
-  if (!length.length || length.longLongValue < 0) { Respond(c, 411, @"Length Required", @"", 0, nil); return; }
-  if (size > MaxSongBytes) { Respond(c, 413, @"Content Too Large", @"", 0, nil); return; }
+  if (!length.length || length.longLongValue < 0) { Respond(c, 411, @"Length Required", @"", cacheControl, 0, nil, nil); return; }
+  if (size > MaxSongBytes) { Respond(c, 413, @"Content Too Large", @"", cacheControl, 0, nil, nil); return; }
   NSFileManager *files = NSFileManager.defaultManager;
   [files createDirectoryAtPath:UploadsFolder() withIntermediateDirectories:YES attributes:nil error:nil];
   NSString *upload = [UploadsFolder() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
   [files createFileAtPath:upload contents:nil attributes:nil];
   NSFileHandle *out = [NSFileHandle fileHandleForWritingAtPath:upload];
-  if (!out) { Respond(c, 500, @"Internal Server Error", @"", 0, nil); return; }
+  if (!out) { Respond(c, 500, @"Internal Server Error", @"", cacheControl, 0, nil, nil); return; }
   void (^done)(BodyResult) = ^(BodyResult result) {
     [out closeFile];
     NSString *path = [SongsFolder() stringByAppendingPathComponent:name];
     if (result == BodyDone && rename(upload.fileSystemRepresentation, path.fileSystemRepresentation) == 0) {
       NSData *body = [NSJSONSerialization dataWithJSONObject:SongFile(SongsFolder(), name) ?: @{} options:0 error:nil];
-      Respond(c, 200, @"OK", @"Content-Type: application/json\r\n", body.length, body);
+      Respond(c, 200, @"OK", @"Content-Type: application/json\r\n", cacheControl, body.length, body, nil);
       return;
     }
     [files removeItemAtPath:upload error:nil];
     if (result == BodyCut) nw_connection_cancel(c);
-    else if (result == BodyNoSpace) Respond(c, 507, @"Insufficient Storage", @"", 0, nil);
-    else Respond(c, 500, @"Internal Server Error", @"", 0, nil);
+    else if (result == BodyNoSpace) Respond(c, 507, @"Insufficient Storage", @"", cacheControl, 0, nil, nil);
+    else Respond(c, 500, @"Internal Server Error", @"", cacheControl, 0, nil, nil);
   };
   // What came with the headers first.
   NSData *first = [start subdataWithRange:NSMakeRange(0, (NSUInteger)MIN((unsigned long long)start.length, size))];
@@ -291,19 +542,22 @@ static void SaveSong(nw_connection_t c, NSString *name, NSArray<NSString *> *lin
 }
 
 // /app/: the imported songs, above.
-static void ServeApp(nw_connection_t c, NSString *method, NSString *path, NSArray<NSString *> *lines, NSData *body) {
-  void (^status)(int, NSString *) = ^(int code, NSString *reason) { Respond(c, code, reason, @"", 0, nil); };
+static void ServeApp(nw_connection_t c, NSString *method, NSString *path, NSArray<NSString *> *lines, NSData *body,
+                     void (^keepAliveNext)(void)) {
+  NSString *cacheControl = @"no-store";
+  void (^status)(int, NSString *) = ^(int code, NSString *reason) { Respond(c, code, reason, @"", cacheControl, 0, nil, nil); };
   if (![Header(lines, @"x-aerodance-key") isEqual:SongsKey()]) { status(403, @"Forbidden"); return; }
   BOOL get = [method isEqual:@"GET"] || [method isEqual:@"HEAD"], head = [method isEqual:@"HEAD"];
   if ([path isEqual:@"/app/songs/"]) {
     if (!get) { status(405, @"Method Not Allowed"); return; }
     NSData *list = SongList();
-    Respond(c, 200, @"OK", @"Content-Type: application/json\r\n", list.length, head ? nil : list);
+    Respond(c, 200, @"OK", @"Content-Type: application/json\r\n", cacheControl, list.length, head ? nil : list, keepAliveNext);
     return;
   }
   NSString *prefix = [path hasPrefix:@"/app/songs/"] ? @"/app/songs/" : [path hasPrefix:@"/app/incoming/"] ? @"/app/incoming/" : nil;
+  if (!prefix) { status(404, @"Not Found"); return; }
   NSString *folder = [prefix isEqual:@"/app/songs/"] ? SongsFolder() : IncomingFolder(), *name = [path substringFromIndex:prefix.length];
-  if (!prefix || !SongName(name)) { status(404, @"Not Found"); return; }
+  if (!SongName(name)) { status(404, @"Not Found"); return; }
   NSString *file = [folder stringByAppendingPathComponent:name];
   if ([method isEqual:@"PUT"] && [prefix isEqual:@"/app/songs/"]) { SaveSong(c, name, lines, body); return; }
   if ([method isEqual:@"DELETE"]) {
@@ -312,53 +566,79 @@ static void ServeApp(nw_connection_t c, NSString *method, NSString *path, NSArra
     return;
   }
   if (!get) { status(405, @"Method Not Allowed"); return; }
-  if (!SongFile(folder, name)) { status(404, @"Not Found"); return; }
-  SendFile(c, file, lines, head);
+  StreamFile(c, file, lines, head, cacheControl, keepAliveNext);
+}
+
+static void Serve(nw_connection_t c, NSString *root, NSMutableData *buffer);
+
+static void HandleRequest(nw_connection_t c, NSString *root, NSMutableData *buffer, NSRange end) {
+  NSString *head = [[NSString alloc] initWithData:[buffer subdataWithRange:NSMakeRange(0, end.location)] encoding:NSUTF8StringEncoding];
+  NSUInteger after = end.location + 4;
+  NSArray<NSString *> *lines = [head componentsSeparatedByString:@"\r\n"];
+  NSArray<NSString *> *parts = [lines.firstObject componentsSeparatedByString:@" "];
+  BOOL isGet = parts.count >= 2 && [parts[0] isEqual:@"GET"];
+  BOOL isHead = parts.count >= 2 && [parts[0] isEqual:@"HEAD"];
+  if (parts.count < 2) {
+    Respond(c, 405, @"Method Not Allowed", @"Content-Type: text/plain\r\n", @"no-cache", 0, nil, nil);
+    return;
+  }
+  NSString *path = [[parts[1] componentsSeparatedByString:@"?"].firstObject stringByRemovingPercentEncoding] ?: @"/";
+  void (^keepAliveNext)(void) = nil;
+  if ((isGet || isHead) && WantsKeepAlive(parts, lines)) {
+    if (buffer.length == after) buffer.length = 0;
+    else [buffer replaceBytesInRange:NSMakeRange(0, after) withBytes:NULL length:0];
+    keepAliveNext = ^{ Serve(c, root, buffer); };
+  }
+  if ([path hasPrefix:@"/app/"]) {
+    NSData *body = keepAliveNext ? [NSData data] : [buffer subdataWithRange:NSMakeRange(after, buffer.length - after)];
+    ServeApp(c, parts[0], path, lines, body, keepAliveNext);
+    return;
+  }
+  if (!(isGet || isHead)) {
+    Respond(c, 405, @"Method Not Allowed", @"Content-Type: text/plain\r\n", @"no-cache", 0, nil, nil);
+    return;
+  }
+  if ([path hasSuffix:@"/"]) path = [path stringByAppendingString:@"index.html"];
+  NSString *file = [[root stringByAppendingPathComponent:path] stringByStandardizingPath];
+  // Inside www/ only: with the "/", a sibling such as www2/ doesn't count.
+  BOOL inside = [file isEqual:root] || [file hasPrefix:[root stringByAppendingString:@"/"]];
+  BOOL dir = NO;
+  if (!inside || ![NSFileManager.defaultManager fileExistsAtPath:file isDirectory:&dir] || dir) {
+    NSData *notFound = [@"not found" dataUsingEncoding:NSUTF8StringEncoding];
+    Respond(c, 404, @"Not Found", @"Content-Type: text/plain\r\n", @"no-cache", notFound.length, isHead ? nil : notFound, nil);
+    return;
+  }
+  NSString *relPath = [file substringFromIndex:root.length];
+  SendFile(c, file, lines, isHead, CacheControlForPath(relPath), keepAliveNext);
 }
 
 static void Serve(nw_connection_t c, NSString *root, NSMutableData *buffer) {
+  NSData *sep = HeaderSeparator();
+  NSRange end = [buffer rangeOfData:sep options:0 range:NSMakeRange(0, buffer.length)];
+  if (end.location != NSNotFound) {
+    HandleRequest(c, root, buffer, end);
+    return;
+  }
   nw_connection_receive(c, 1, 64 * 1024, ^(dispatch_data_t content, nw_content_context_t ctx, bool complete, nw_error_t error) {
     if (content) dispatch_data_apply(content, ^bool(dispatch_data_t region, size_t offset, const void *bytes, size_t size) {
       [buffer appendBytes:bytes length:size]; return true;
     });
-    NSRange end = [buffer rangeOfData:[NSData dataWithBytes:"\r\n\r\n" length:4] options:0 range:NSMakeRange(0, buffer.length)];
-    if (end.location == NSNotFound) {
-      if (error || complete || buffer.length > 64 * 1024) nw_connection_cancel(c); else Serve(c, root, buffer);
+    NSRange found = [buffer rangeOfData:sep options:0 range:NSMakeRange(0, buffer.length)];
+    if (found.location == NSNotFound) {
+      if (error || complete || buffer.length > 64 * 1024) nw_connection_cancel(c);
+      else Serve(c, root, buffer);
       return;
     }
-    NSString *head = [[NSString alloc] initWithData:[buffer subdataWithRange:NSMakeRange(0, end.location)] encoding:NSUTF8StringEncoding];
-    NSArray<NSString *> *lines = [head componentsSeparatedByString:@"\r\n"];
-    NSArray *parts = [lines.firstObject componentsSeparatedByString:@" "];
-    BOOL isHead = parts.count >= 2 && [parts[0] isEqual:@"HEAD"];
-    void (^reply)(int, NSString *, NSString *, NSData *) = ^(int status, NSString *reason, NSString *headers, NSData *body) {
-      Respond(c, status, reason, headers, body.length, isHead ? nil : body);
-    };
-    if (parts.count < 2) { reply(405, @"Method Not Allowed", @"Content-Type: text/plain\r\n", [NSData data]); return; }
-    NSString *path = [[parts[1] componentsSeparatedByString:@"?"].firstObject stringByRemovingPercentEncoding] ?: @"/";
-    if ([path hasPrefix:@"/app/"]) {
-      NSUInteger after = end.location + 4;
-      ServeApp(c, parts[0], path, lines, [buffer subdataWithRange:NSMakeRange(after, buffer.length - after)]);
-      return;
-    }
-    if (!([parts[0] isEqual:@"GET"] || isHead)) {
-      reply(405, @"Method Not Allowed", @"Content-Type: text/plain\r\n", [NSData data]); return;
-    }
-    if ([path hasSuffix:@"/"]) path = [path stringByAppendingString:@"index.html"];
-    NSString *file = [[root stringByAppendingPathComponent:path] stringByStandardizingPath];
-    // Inside www/ only: with the "/", a sibling such as www2/ doesn't count.
-    BOOL inside = [file isEqual:root] || [file hasPrefix:[root stringByAppendingString:@"/"]];
-    BOOL dir = NO;
-    if (!inside || ![NSFileManager.defaultManager fileExistsAtPath:file isDirectory:&dir] || dir) {
-      reply(404, @"Not Found", @"Content-Type: text/plain\r\n", [@"not found" dataUsingEncoding:NSUTF8StringEncoding]); return;
-    }
-    SendFile(c, file, lines, isHead);
+    HandleRequest(c, root, buffer, found);
   });
 }
 
 // Listens on 127.0.0.1 itself, not every address on the loopback interface. Each state change is
 // handed to `changed` on the main queue.
 static nw_listener_t StartServer(NSString *root, void (^changed)(nw_listener_t, nw_listener_state_t)) {
-  nw_parameters_t params = nw_parameters_create_secure_tcp(NW_PARAMETERS_DISABLE_PROTOCOL, NW_PARAMETERS_DEFAULT_CONFIGURATION);
+  nw_parameters_t params = nw_parameters_create_secure_tcp(NW_PARAMETERS_DISABLE_PROTOCOL, ^(nw_protocol_options_t tcp) {
+    nw_tcp_options_set_no_delay(tcp, true);
+  });
   nw_parameters_set_required_interface_type(params, nw_interface_type_loopback);
   nw_parameters_set_local_endpoint(params, nw_endpoint_create_host("127.0.0.1", Port().UTF8String));
   nw_parameters_set_reuse_local_address(params, true);
@@ -371,7 +651,8 @@ static nw_listener_t StartServer(NSString *root, void (^changed)(nw_listener_t, 
     Serve(c, root, [NSMutableData data]);
   });
   nw_listener_set_state_changed_handler(listener, ^(nw_listener_state_t state, nw_error_t error) {
-    NSLog(@"aerodance: server state %d error %@", state, error);
+    if (error) NSLog(@"aerodance: server state %d error %@", state, error);
+    else DevLog(@"aerodance: server state %d", state);
     dispatch_async(dispatch_get_main_queue(), ^{ changed(listener, state); });
   });
   nw_listener_start(listener);
@@ -456,9 +737,9 @@ static nw_listener_t StartServer(NSString *root, void (^changed)(nw_listener_t, 
   script = [script stringByReplacingOccurrencesOfString:@"__SITE__" withString:site];
   // The key for the imported songs' routes, which only this page gets (SongsKey).
   script = [script stringByReplacingOccurrencesOfString:@"__SONGS_KEY__" withString:SongsKey()];
-  // Files the picker and unfinished saves left behind last time.
-  [NSFileManager.defaultManager removeItemAtPath:IncomingFolder() error:nil];
-  [NSFileManager.defaultManager removeItemAtPath:UploadsFolder() error:nil];
+  // Files the picker and unfinished saves left behind last time, renamed aside synchronously and
+  // deleted off the main thread.
+  CleanupTempFoldersInBackground();
   self.injectSource = script;
   // --drive '<json>': steps for inject.js to play, as the Apple TV app's launch config takes them.
   NSString *drive = LaunchArg(@"--drive", nil);
@@ -476,8 +757,9 @@ static nw_listener_t StartServer(NSString *root, void (^changed)(nw_listener_t, 
 #endif
   web.UIDelegate = self;
   web.navigationDelegate = self;
-  web.opaque = NO;
+  web.opaque = YES;
   web.backgroundColor = UIColor.blackColor;
+  web.underPageBackgroundColor = UIColor.blackColor;
   web.scrollView.backgroundColor = UIColor.blackColor;
   web.scrollView.scrollEnabled = NO;
   web.scrollView.bounces = NO;
@@ -486,7 +768,7 @@ static nw_listener_t StartServer(NSString *root, void (^changed)(nw_listener_t, 
   _web = web;
 
   NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%@%@", Port(), LaunchArg(@"--path", @"/")]];
-  NSLog(@"aerodance loading %@ (report: %@)", url, report.length ? report : @"off");
+  DevLog(@"aerodance loading %@ (report: %@)", url, report.length ? report : @"off");
   // --clear-website-data starts as if WebKit had cleared the page's storage, to test the saved copy.
   if (LaunchFlag(@"--clear-website-data")) {
     [WKWebsiteDataStore.defaultDataStore removeDataOfTypes:WKWebsiteDataStore.allWebsiteDataTypes modifiedSince:NSDate.distantPast completionHandler:^{
@@ -553,10 +835,15 @@ static nw_listener_t StartServer(NSString *root, void (^changed)(nw_listener_t, 
   if (!url || !_web) return;
   self.pendingURL = nil;
   // WebKit's memory cache keeps the failures of a load while the server was down (the page's
-  // scripts), which would leave the next load black too. Every file is local, so it's cheap to lose.
-  [WKWebsiteDataStore.defaultDataStore removeDataOfTypes:[NSSet setWithObject:WKWebsiteDataTypeMemoryCache] modifiedSince:NSDate.distantPast completionHandler:^{
+  // scripts), which would leave the next load black too. Only clear it on failure/restart reloads
+  // so clean launches skip the XPC round-trip.
+  if (self.loadFailures > 0 || self.reloadWanted) {
+    [WKWebsiteDataStore.defaultDataStore removeDataOfTypes:[NSSet setWithObject:WKWebsiteDataTypeMemoryCache] modifiedSince:NSDate.distantPast completionHandler:^{
+      [self.web loadRequest:[NSURLRequest requestWithURL:url]];
+    }];
+  } else {
     [self.web loadRequest:[NSURLRequest requestWithURL:url]];
-  }];
+  }
 }
 
 // The reload after a server restart waits until the player isn't in a song (loading, calibrating,
@@ -565,9 +852,10 @@ static nw_listener_t StartServer(NSString *root, void (^changed)(nw_listener_t, 
   if (!self.reloadWanted || !_web || self.serverState != nw_listener_state_ready) return;
   NSString *phase = self.page[@"gamePhase"];
   if (phase && ![@[@"results", @"error"] containsObject:phase]) return;
-  self.reloadWanted = NO;
   NSLog(@"aerodance: reloading the page from the restarted server");
+  // Keep reloadWanted set through loadWhenServerReady -> loadPending so loadPending clears the cache.
   [self loadWhenServerReady:_web.URL];
+  self.reloadWanted = NO;
 }
 
 - (BOOL)isOurs:(NSURL *)url { return [url.host isEqual:@"127.0.0.1"] && url.port.integerValue == Port().integerValue; }
@@ -674,7 +962,7 @@ static nw_listener_t StartServer(NSString *root, void (^changed)(nw_listener_t, 
     self.held = phone;
   }
   if ([was isEqual:self.hostState]) return;
-  NSLog(@"aerodance: host %@", JSON(self.hostState));
+  DevLog(@"aerodance: host %@", JSON(self.hostState));
   [self tellPageHost];
 }
 
@@ -689,7 +977,7 @@ static nw_listener_t StartServer(NSString *root, void (^changed)(nw_listener_t, 
 }
 
 - (void)hostChanged {
-  NSLog(@"aerodance: host %@", JSON(self.hostState));
+  DevLog(@"aerodance: host %@", JSON(self.hostState));
   if (!_web) return;  // the page starts with it
   [self installScripts];
   [self tellPageHost];
@@ -1050,7 +1338,7 @@ static UIColor *RemoteBackground(void) { return [UIColor colorWithRed:0x1f / 255
     tv.delegateClass = TVSceneDelegate.class;
     self.tvAccessory = [self registerSceneAccessory:[UISceneAccessory externalNonInteractiveSceneAccessoryWithConfiguration:tv]];
     self.tvAccessory.enabled = YES;
-    NSLog(@"aerodance: registered the TV scene accessory (available: %d)", self.tvAccessory.isAvailable);
+    DevLog(@"aerodance: registered the TV scene accessory (available: %d)", self.tvAccessory.isAvailable);
   }
 }
 
@@ -1110,8 +1398,9 @@ static UIColor *RemoteBackground(void) { return [UIColor colorWithRed:0x1f / 255
   web.inspectable = YES;
 #endif
   web.navigationDelegate = self;
-  web.opaque = NO;
+  web.opaque = YES;
   web.backgroundColor = RemoteBackground();
+  web.underPageBackgroundColor = RemoteBackground();
   web.scrollView.backgroundColor = RemoteBackground();
   web.scrollView.scrollEnabled = NO;
   web.scrollView.bounces = NO;
@@ -1128,7 +1417,7 @@ static UIColor *RemoteBackground(void) { return [UIColor colorWithRed:0x1f / 255
 
 // The remote loads from the game's own server once it's ready, and again if it couldn't, as the
 // game does (GameHost): a failure replaces a server that only looks ready, and retries back off
-// from 0.5 s to 8 s. WebKit's memory cache would keep the failed loads, so it goes first.
+// from 0.5 s to 8 s. On retries, clear WebKit's memory cache so failed subresources aren't reused.
 - (void)loadRemote {
   // (Only while the game is on a TV: the remote waits for the next one otherwise.)
   if (!self.remoteWeb || self.remoteLoading || !GameHost.shared.serverReady || !GameHost.shared.onTV) return;
@@ -1136,9 +1425,13 @@ static UIColor *RemoteBackground(void) { return [UIColor colorWithRed:0x1f / 255
   self.remoteLoads++;
   self.remoteSent = nil;
   NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%@/remote/", Port()]];
-  [WKWebsiteDataStore.defaultDataStore removeDataOfTypes:[NSSet setWithObject:WKWebsiteDataTypeMemoryCache] modifiedSince:NSDate.distantPast completionHandler:^{
+  if (self.remoteFailures > 0) {
+    [WKWebsiteDataStore.defaultDataStore removeDataOfTypes:[NSSet setWithObject:WKWebsiteDataTypeMemoryCache] modifiedSince:NSDate.distantPast completionHandler:^{
+      [self.remoteWeb loadRequest:[NSURLRequest requestWithURL:url]];
+    }];
+  } else {
     [self.remoteWeb loadRequest:[NSURLRequest requestWithURL:url]];
-  }];
+  }
 }
 
 - (void)retryRemote:(NSString *)reason {

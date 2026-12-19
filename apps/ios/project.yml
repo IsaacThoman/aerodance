@@ -74,14 +74,18 @@ targets:
         # about. Development builds also get NSAllowsLocalNetworking, for --report.
         NSLocalNetworkUsageDescription: aerodance connects to your phone on this network when you use it as the camera.
     settings:
-      PRODUCT_NAME: aerodance
-      PRODUCT_BUNDLE_IDENTIFIER: ${IOS_BUNDLE_ID}
-      DEVELOPMENT_TEAM: ${IOS_TEAM_ID}
-      MARKETING_VERSION: "0.1"
-      CURRENT_PROJECT_VERSION: "1"
-      CODE_SIGN_STYLE: Automatic
-      GENERATE_INFOPLIST_FILE: NO
-      CLANG_ENABLE_OBJC_ARC: YES
-      TARGETED_DEVICE_FAMILY: "1,2"
-      # aerodance.icon, above.
-      ASSETCATALOG_COMPILER_APPICON_NAME: aerodance
+      base:
+        PRODUCT_NAME: aerodance
+        PRODUCT_BUNDLE_IDENTIFIER: ${IOS_BUNDLE_ID}
+        DEVELOPMENT_TEAM: ${IOS_TEAM_ID}
+        MARKETING_VERSION: "0.1"
+        CURRENT_PROJECT_VERSION: "1"
+        CODE_SIGN_STYLE: Automatic
+        GENERATE_INFOPLIST_FILE: NO
+        CLANG_ENABLE_OBJC_ARC: YES
+        TARGETED_DEVICE_FAMILY: "1,2"
+        # aerodance.icon, above.
+        ASSETCATALOG_COMPILER_APPICON_NAME: aerodance
+      configs:
+        Release:
+          GCC_OPTIMIZATION_LEVEL: "3"
