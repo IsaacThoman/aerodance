@@ -32,15 +32,30 @@ export function initNav() {
   let height = window.innerHeight;
   let atFoot = false;
   let queued = false;
+  let barBottom = 0;
+  const measureBar = () => { barBottom = nav.offsetTop + bar.offsetTop + bar.offsetHeight; };
+  measureBar();
+  const barObserver = new ResizeObserver(measureBar);
+  barObserver.observe(bar);
 
   const update = () => {
     queued = false;
+    // Desktop never hides the nav: avoid scrollHeight/offsetHeight layout reads on scroll frames.
+    if (!phone.matches) {
+      const y = Math.max(0, window.scrollY);
+      nav.toggleAttribute('data-scrolled', y > 24);
+      if (hidden) {
+        hidden = false;
+        turn = y;
+        nav.toggleAttribute('data-hidden', false);
+      }
+      return;
+    }
     // Everything is measured before anything changes, so a frame lays out once. iOS pulls a page
     // past either end and springs it back; clamped to the page, the bounce isn't a scroll.
     const foot = Math.max(0, root.scrollHeight - window.innerHeight);
     const y = Math.min(Math.max(window.scrollY, 0), foot);
-    // Where the bar's foot rests (offsets leave out its slide): above it, the page is at its top.
-    const top = nav.offsetTop + bar.offsetTop + bar.offsetHeight;
+    const top = barBottom;
     nav.toggleAttribute('data-scrolled', y > 24);
 
     // Safari's toolbars grow and shrink as the page scrolls, changing the window's height a pixel or
@@ -53,7 +68,7 @@ export function initNav() {
     height = window.innerHeight;
 
     let hide = false;
-    if (phone.matches && !held && y > top) {
+    if (!held && y > top) {
       turn = hidden ? Math.max(turn, y) : Math.min(turn, y);
       hide = hidden ? turn - y < SHOW_AFTER : y - turn >= HIDE_AFTER;
     } else {

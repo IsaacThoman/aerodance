@@ -12,19 +12,28 @@
 
 /** The hardest of the AV1 files, stages/falls-av1.mp4, as MediaCapabilities takes it: its codecs as the file gives them, its size, frame rate and bitrate. */
 const HARDEST: VideoConfiguration = { contentType: 'video/mp4; codecs="av01.0.09M.08"', width: 1280, height: 960, framerate: 60, bitrate: 6_740_000 };
+/** The compact mobile hero AV1 file (hero-sm-av1.mp4) so phones aren't rejected by desktop 60 fps bitrate. */
+const COMPACT: VideoConfiguration = { contentType: 'video/mp4; codecs="av01.0.05M.08"', width: 640, height: 360, framerate: 30, bitrate: 1_500_000 };
 
-let choice: Promise<boolean> | undefined;
+const choices = new Map<VideoConfiguration, Promise<boolean>>();
 
-/** Whether the page plays its videos' AV1 encodings: asked once. */
-export const playsAv1 = () => (choice ??= (async () => {
-  try {
-    const info = await navigator.mediaCapabilities.decodingInfo({ type: 'file', video: HARDEST });
-    return info.supported && info.smooth && (info.powerEfficient || !matchMedia('(hover: none)').matches);
-  } catch {
-    // No MediaCapabilities, or it couldn't say.
-    return false;
+/** Whether the page plays AV1 encodings for the given profile: asked once per profile. */
+export const playsAv1 = (profile: VideoConfiguration = HARDEST) => {
+  let pending = choices.get(profile);
+  if (!pending) {
+    pending = (async () => {
+      try {
+        const info = await navigator.mediaCapabilities.decodingInfo({ type: 'file', video: profile });
+        return info.supported && info.smooth && (info.powerEfficient || !matchMedia('(hover: none)').matches);
+      } catch {
+        // No MediaCapabilities, or it couldn't say.
+        return false;
+      }
+    })();
+    choices.set(profile, pending);
   }
-})());
+  return pending;
+};
 
 /**
  * Gives `video` the source the browser would take from its <source>s if they were only the page's
@@ -33,8 +42,10 @@ export const playsAv1 = () => (choice ??= (async () => {
  * takes that as asking for the video. Until this resolves, nothing may load or play the video.
  */
 export async function chooseSource(video: HTMLVideoElement) {
-  const av1 = await playsAv1();
   const sources = [...video.querySelectorAll('source')];
+  const av1Candidate = sources.find((s) => s.type.includes('av01') && (!s.media || matchMedia(s.media).matches));
+  const profile = av1Candidate?.type.includes('av01.0.05M.08') ? COMPACT : HARDEST;
+  const av1 = await playsAv1(profile);
   const source = sources.find((s) => s.type.includes('av01') === av1 && (!s.media || matchMedia(s.media).matches));
   for (const s of sources) s.remove();
   if (source) video.src = source.src;

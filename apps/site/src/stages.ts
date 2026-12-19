@@ -26,12 +26,17 @@ const STEPS: Record<string, number | undefined> = { ArrowRight: 1, ArrowLeft: -1
 
 // Each stage's full-size still. Only the first is in the page to begin with: the others start as
 // their thumbnail and get theirs when they're about to be shown.
-const STILLS = import.meta.glob<string>('../media/stages/*.webp', { eager: true, query: '?url', import: 'default' });
+const STILLS = import.meta.glob<string>(['../media/stages/*.webp', '!../media/stages/*-thumb.webp'], { eager: true, query: '?url', import: 'default' });
 
 type Clip = {
   tab: HTMLButtonElement;
+  bar: HTMLElement;
   slide: HTMLElement;
   video: HTMLVideoElement;
+  /** Original network URL chosen by codec.ts, retained so evicted blobs can reload from HTTP cache. */
+  remoteSrc: string;
+  blobUrl: string | null;
+  lastUsed: number;
   /**
    * On its way in: not started; started out of sight to see that it plays; seen to, and paused
    * back at its start to wait for its cue; or started again on its cue.
@@ -71,9 +76,40 @@ export function initStages() {
   const toggle = section.querySelector<HTMLButtonElement>('[data-stages-toggle]')!;
   const clips: Clip[] = tabs.map((tab) => {
     const slide = section.querySelector<HTMLElement>(`[data-slide="${tab.dataset.stage}"]`)!;
-    return { tab, slide, video: slide.querySelector('video')!, phase: 'idle', loading: 'no', broken: false, from: 0, started: false, framed: false, watch: 0 };
+    const bar = document.createElement('i');
+    bar.className = 'stab__bar';
+    bar.setAttribute('aria-hidden', 'true');
+    tab.append(bar);
+    return {
+      tab, bar, slide, video: slide.querySelector('video')!, remoteSrc: '', blobUrl: null, lastUsed: 0,
+      phase: 'idle', loading: 'no', broken: false, from: 0, started: false, framed: false, watch: 0,
+    };
   });
   section.style.setProperty('--fade', `${FADE}s`);
+  let useSeq = 0;
+
+  // Keep at most 2 stage clip Blobs in RAM at once (active + next/leaving); inactive ones revoke
+  // their Object URLs and fall back to the immutable HTTP cache when revisited.
+  const trimBlobs = () => {
+    const live = clips
+      .map((c, idx) => ({ c, idx }))
+      .filter(({ c }) => c.blobUrl !== null);
+    if (live.length <= 2) return;
+    live.sort((a, b) => a.c.lastUsed - b.c.lastUsed);
+    let kept = live.length;
+    for (const { c, idx } of live) {
+      if (kept <= 2) break;
+      if (idx === shown || idx === leaving || idx === next) continue;
+      URL.revokeObjectURL(c.blobUrl!);
+      c.blobUrl = null;
+      c.video.pause();
+      c.video.preload = 'none';
+      c.video.src = c.remoteSrc;
+      c.loading = 'no';
+      c.phase = 'idle';
+      kept--;
+    }
+  };
 
   // The stage on show; the one whose tab is chosen, which a press changes at once, though its
   // stage only shows once its clip plays; and the clip on its way in, if any.
@@ -124,13 +160,18 @@ export function initStages() {
     const clip = clips[i];
     if (!sourced || clip.loading !== 'no' || holdsVideo()) return;
     clip.loading = 'fetching';
+    clip.lastUsed = ++useSeq;
     const { video } = clip;
-    fetch(video.src, { priority: 'low' })
+    fetch(clip.remoteSrc || video.src, { priority: 'low' })
       .then((response) => (response.ok ? response.blob() : Promise.reject(new Error(`${response.status}`))))
       .then((whole) => {
-        video.src = URL.createObjectURL(whole);
+        if (clip.blobUrl) URL.revokeObjectURL(clip.blobUrl);
+        clip.blobUrl = URL.createObjectURL(whole);
+        clip.lastUsed = ++useSeq;
+        video.src = clip.blobUrl;
         video.preload = 'auto';
         clip.loading = 'whole';
+        trimBlobs();
       }, () => {
         // Not to be fetched (from another origin, say): the browser loads it as it would.
         video.preload = 'auto';
@@ -179,17 +220,21 @@ export function initStages() {
   };
 
   const selectTab = (i: number) => {
-    tabs.forEach((tab, j) => {
-      const active = j === i;
-      tab.classList.toggle('is-active', active);
-      tab.setAttribute('aria-selected', String(active));
-      tab.tabIndex = active ? 0 : -1;
-      tab.style.removeProperty('--progress');
-    });
+    // Measure before mutating tab classes/attributes to avoid forced synchronous layout.
     const tab = tabs[i];
+    const scrollLeft = tablist.scrollWidth > tablist.clientWidth
+      ? tab.offsetLeft - (tablist.clientWidth - tab.offsetWidth) / 2
+      : null;
+    tabs.forEach((t, j) => {
+      const active = j === i;
+      t.classList.toggle('is-active', active);
+      t.setAttribute('aria-selected', String(active));
+      t.tabIndex = active ? 0 : -1;
+      clips[j].bar.style.transform = 'scaleX(0)';
+    });
     panel.setAttribute('aria-labelledby', tab.id);
     // On a phone the tabs are a strip: keep the chosen one in sight.
-    if (tablist.scrollWidth > tablist.clientWidth) tablist.scrollTo({ left: tab.offsetLeft - (tablist.clientWidth - tab.offsetWidth) / 2, behavior: reducedMotion() ? 'auto' : 'smooth' });
+    if (scrollLeft !== null) tablist.scrollTo({ left: scrollLeft, behavior: reducedMotion() ? 'auto' : 'smooth' });
   };
 
   const endFade = () => {
@@ -200,6 +245,7 @@ export function initStages() {
     slide.style.removeProperty('--fade');
     stop(leaving);
     leaving = -1;
+    trimBlobs();
   };
 
   // Puts stage i on show. The stage on show until now fades out on top of it over FADE, or over
@@ -264,7 +310,7 @@ export function initStages() {
     }
     // The cue for the next clip.
     const cue = length - FADE;
-    if (chosen === shown) on.tab.style.setProperty('--progress', String(Math.min(1, Math.max(0, t / cue)) || 0));
+    if (chosen === shown) on.bar.style.transform = `scaleX(${Math.min(1, Math.max(0, t / cue)) || 0})`;
     if (leaving >= 0) return;
 
     // What comes in next: a chosen stage; or the clip of the stage on show, over its still; or
@@ -439,7 +485,7 @@ export function initStages() {
   }, '100%');
 
   // Once every clip has its source, the first can load if the viewer is near.
-  Promise.all(clips.map((clip) => chooseSource(clip.video))).then(() => {
+  Promise.all(clips.map((clip) => chooseSource(clip.video).then(() => { clip.remoteSrc = clip.video.src; }))).then(() => {
     sourced = true;
     if (near) load(shown);
   });

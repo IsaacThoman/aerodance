@@ -9,6 +9,8 @@ import { holdsVideo, onMotionChange, pauseButton, reducedMotion, waitForPress, w
 export function initHero() {
   initVideo();
   initParallax();
+  const hero = document.querySelector<HTMLElement>('.hero');
+  if (hero) watchVisible(hero, (now) => hero.classList.toggle('is-offscreen', !now), '120px');
 }
 
 function initVideo() {
@@ -19,8 +21,9 @@ function initVideo() {
 
   let sourced = false;
   let visible = false;
+  let pageLoaded = document.readyState === 'complete';
   const sync = () => {
-    if (!sourced) return;
+    if (!sourced || !pageLoaded) return;
     if (holdsVideo() || !visible) {
       video.pause();
       return;
@@ -34,6 +37,7 @@ function initVideo() {
   pauseButton(toggle, { pause: 'Pause the video and all animation', play: 'Play the video and all animation' });
   onMotionChange(sync);
   watchVisible(frame, (now) => { visible = now; sync(); }, '120px');
+  if (!pageLoaded) window.addEventListener('load', () => { pageLoaded = true; sync(); }, { once: true });
   chooseSource(video).then(() => {
     sourced = true;
     video.preload = 'metadata';
