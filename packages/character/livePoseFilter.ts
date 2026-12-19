@@ -15,16 +15,17 @@ export class LivePoseFilter {
       return this.current;
     }
     const alpha=1-Math.exp(-Math.max(0,delta)/this.timeConstant);
-    this.settling=false;
-    const current=this.current;
-    pose.landmarks.forEach((p,i)=>{
-      const joint=current.landmarks[i];
-      for(const axis of ['x','y','z'] as const) {
-        joint[axis]+=(p[axis]-joint[axis])*alpha;
-        if(Math.abs(p[axis]-joint[axis])>.0002) this.settling=true;
-      }
+    let settling=false;
+    const src=pose.landmarks, dst=this.current.landmarks;
+    for(let i=0;i<src.length;i++) {
+      const p=src[i], joint=dst[i];
+      joint.x+=(p.x-joint.x)*alpha;
+      joint.y+=(p.y-joint.y)*alpha;
+      joint.z+=(p.z-joint.z)*alpha;
+      if(!settling && (Math.abs(p.x-joint.x)>.0002 || Math.abs(p.y-joint.y)>.0002 || Math.abs(p.z-joint.z)>.0002)) settling=true;
       joint.confidence=p.confidence;
-    });
+    }
+    this.settling=settling;
     return this.current;
   }
 }

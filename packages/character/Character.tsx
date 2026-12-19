@@ -1,14 +1,14 @@
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import type { RefObject } from "react";
 import { useFrame, useLoader, useThree } from "@react-three/fiber";
 import {
   AnimationMixer,
+  FrontSide,
   MeshPhysicalMaterial,
   MeshBasicMaterial,
-  Color,
   BufferAttribute,
 } from "three";
-import type { BufferGeometry, ColorRepresentation, Mesh, Object3D, Skeleton, SkinnedMesh } from "three";
+import type { BufferGeometry, ColorRepresentation, Material, Mesh, Object3D, Skeleton, SkinnedMesh } from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { createRetargeter } from "./motion.ts";
 import { createPoseApplier } from "./retarget.ts";
@@ -54,6 +54,8 @@ export interface CharacterProps {
   live?: boolean;
   /** Seconds since the character popped like a balloon (balloonPop.ts); negative while whole. */
   popRef?: RefObject<number>;
+  /** Rendered under scene.overrideMaterial (e.g. mirror cutouts): skip gel geometry/materials and skin bounds. */
+  cutout?: boolean;
   url?: string;
 }
 const isMesh = (o: Object3D): o is Mesh => "isMesh" in o && o.isMesh === true;
@@ -105,15 +107,27 @@ export function gelGeometry(source: BufferGeometry) {
     const h = (pos.getY(i) - min) / range;
     const brightness = 0.065 + 0.935 * Math.pow(1 - h, 1.35);
     heights[i] = h;
-    colors.set(
-      [brightness, brightness * 0.8, brightness * (1 - 0.8 * h * h)],
-      i * 3,
-    );
+    const base = i * 3;
+    colors[base] = brightness;
+    colors[base + 1] = brightness * 0.8;
+    colors[base + 2] = brightness * (1 - 0.8 * h * h);
   }
   geo.setAttribute("color", new BufferAttribute(colors, 3));
   geo.setAttribute("gelHeight", new BufferAttribute(heights, 1));
   return geo;
 }
+
+const gelGeometryCache = new WeakMap<BufferGeometry, BufferGeometry>();
+function sharedGelGeometry(source: BufferGeometry): BufferGeometry {
+  const cached = gelGeometryCache.get(source);
+  if (cached) return cached;
+  const geo = gelGeometry(source);
+  gelGeometryCache.set(source, geo);
+  gelGeometryCache.set(geo, geo);
+  return geo;
+}
+
+const patchedAccessoryMaterials = new WeakSet<Material>();
 
 export default function Character({
   appearance,
@@ -128,6 +142,7 @@ export default function Character({
   calibration,
   live = false,
   popRef,
+  cutout = false,
   url = modelUrl,
 }: CharacterProps) {
   const gltf = useLoader(GLTFLoader, url);
@@ -143,7 +158,7 @@ export default function Character({
   // Custom models can animate accessory nodes; retain their animation bindings.
   const accessories = useMemo(() => createAccessorySelector(model, { detach: url === modelUrl }), [model, url]);
   const rigid = useMemo(() => hasRigidSkinning(gltf.scene), [gltf]);
-  const updateBounds = useMemo(() => createSkinBounds(model), [model]);
+  const updateBounds = useMemo(() => (cutout ? null : createSkinBounds(model)), [model, cutout]);
   const retarget = useMemo(
     () => (motion ? createRetargeter(model, motion, person) : null),
     [model, motion, person],
@@ -155,54 +170,106 @@ export default function Character({
   const poseFilter=useMemo(()=>new LivePoseFilter(),[model,calibration,live]);
   const invalidate=useThree(state=>state.invalidate);
   const mixer = useMemo(() => new AnimationMixer(model), [model]);
-  const pop = useMemo(() => popRef ? new BalloonPop() : null, [popRef]);
+  const pop = useMemo(() => (!cutout && popRef ? new BalloonPop() : null), [cutout, popRef]);
   const ink = useMemo(() => {
+    if (cutout) return null;
     const material = new MeshBasicMaterial({
-      color: "#020611", transparent: !!opacityRef, depthWrite: !opacityRef,
+      name: "Ink", color: "#020611", transparent: !!opacityRef, depthWrite: !opacityRef,
     });
     if (rigid) patchRigidSkinning(material);
-    pop?.extend(material, false);
     return material;
-  }, [opacityRef, pop, rigid]);
+  }, [cutout, opacityRef, rigid]);
   const gel = useMemo(() => {
+    if (cutout) return null;
     const material = createGelMaterial();
     if (rigid) patchRigidSkinning(material);
-    pop?.extend(material, true);
     return material;
-  }, [pop, rigid]);
+  }, [cutout, rigid]);
+  const popState = useRef<{
+    gel: MeshPhysicalMaterial | null;
+    ink: MeshBasicMaterial | null;
+    active: boolean;
+    gelMeshes: Mesh[];
+    inkMeshes: Mesh[];
+  }>({ gel: null, ink: null, active: false, gelMeshes: [], inkMeshes: [] });
   useEffect(() => {
-    const ownedGeometries: BufferGeometry[] = [];
     const skeletons = new Set<Skeleton>();
     model.traverse((obj) => {
-      if (isMesh(obj)) {
-        if ((obj as SkinnedMesh).isSkinnedMesh) skeletons.add((obj as SkinnedMesh).skeleton);
-        obj.castShadow = true;
-        obj.receiveShadow = true;
-        if (!Array.isArray(obj.material) && obj.material.name === "AquaGel") {
-          const geo = gelGeometry(obj.geometry);
-          ownedGeometries.push(geo);
-          obj.geometry = geo;
-          obj.material = gel;
-        }
-        if (!Array.isArray(obj.material) && obj.material.name === "Ink") obj.material = ink;
-      }
+      if ((obj as SkinnedMesh).isSkinnedMesh) skeletons.add((obj as SkinnedMesh).skeleton);
     });
-    // Changes made here don't draw by themselves on a canvas that renders on demand.
-    invalidate();
     return () => {
-      ownedGeometries.forEach((geo) => geo.dispose());
       skeletons.forEach((skeleton) => skeleton.dispose());
       mixer.stopAllAction();
       mixer.uncacheRoot(model);
-      gel.dispose();
-      ink.dispose();
     };
-  }, [model, mixer, gel, ink, invalidate]);
+  }, [model, mixer]);
+  useEffect(() => () => {
+    gel?.dispose();
+    ink?.dispose();
+  }, [gel, ink]);
   useEffect(() => {
-    gel.color = new Color(appearance.color);
-    gel.roughness = 0.36 - appearance.gloss * 0.0029;
-    gel.clearcoat = 0.4 + appearance.gloss * 0.006;
-    gel.opacity = appearance.opacity ?? 0.72;
+    const state = popState.current;
+    state.gelMeshes = [];
+    state.inkMeshes = [];
+    state.active = false;
+    if (!cutout && gel && ink) {
+      model.traverse((obj) => {
+        if (!isMesh(obj)) return;
+        obj.castShadow = true;
+        obj.receiveShadow = true;
+        if (!Array.isArray(obj.material) && obj.material.name === "AquaGel") {
+          obj.geometry = sharedGelGeometry(obj.geometry);
+          obj.material = gel;
+          state.gelMeshes.push(obj);
+        } else if (!Array.isArray(obj.material) && obj.material.name === "Ink") {
+          obj.material = ink;
+          state.inkMeshes.push(obj);
+        } else if ((obj as SkinnedMesh).isSkinnedMesh) {
+          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+          for (let i = 0; i < mats.length; i++) {
+            const mat = mats[i];
+            if (rigid && !patchedAccessoryMaterials.has(mat)) {
+              patchRigidSkinning(mat);
+              mat.needsUpdate = true;
+              patchedAccessoryMaterials.add(mat);
+            }
+            if (url === modelUrl && mat.side !== FrontSide) {
+              mat.side = FrontSide;
+              mat.needsUpdate = true;
+            }
+          }
+        }
+      });
+    }
+    // Changes made here don't draw by themselves on a canvas that renders on demand.
+    invalidate();
+    return () => {
+      state.gel?.dispose();
+      state.ink?.dispose();
+      state.gel = null;
+      state.ink = null;
+      state.active = false;
+      state.gelMeshes = [];
+      state.inkMeshes = [];
+    };
+  }, [model, gel, ink, pop, rigid, url, cutout, invalidate]);
+  useEffect(() => {
+    if (gel) {
+      const roughness = 0.36 - appearance.gloss * 0.0029;
+      const clearcoat = 0.4 + appearance.gloss * 0.006;
+      const opacity = appearance.opacity ?? 0.72;
+      gel.color.set(appearance.color);
+      gel.roughness = roughness;
+      gel.clearcoat = clearcoat;
+      gel.opacity = opacity;
+      const popGel = popState.current.gel;
+      if (popGel) {
+        popGel.color.set(appearance.color);
+        popGel.roughness = roughness;
+        popGel.clearcoat = clearcoat;
+        popGel.opacity = opacity;
+      }
+    }
     accessories.select(appearance.accessory);
     invalidate();
     return () => accessories.restore();
@@ -218,10 +285,45 @@ export default function Character({
   }, [animation, gltf, mixer, retarget, applyPose]);
   useFrame((_, delta) => {
     if (activeRef && !activeRef.current) return;
-    if (pop && popRef) pop.update(popRef.current);
+    if (pop && popRef && gel && ink) {
+      const popping = pop.update(popRef.current);
+      const state = popState.current;
+      if (popping !== state.active) {
+        state.active = popping;
+        if (popping) {
+          if (!state.gel) {
+            const material = createGelMaterial();
+            if (rigid) patchRigidSkinning(material);
+            pop.extend(material, true);
+            state.gel = material;
+          }
+          if (!state.ink) {
+            const material = new MeshBasicMaterial({
+              name: "Ink", color: "#020611", transparent: !!opacityRef, depthWrite: !opacityRef,
+            });
+            if (rigid) patchRigidSkinning(material);
+            pop.extend(material, false);
+            state.ink = material;
+          }
+          state.gel.color.copy(gel.color);
+          state.gel.roughness = gel.roughness;
+          state.gel.clearcoat = gel.clearcoat;
+          state.gel.opacity = gel.opacity;
+          state.ink.opacity = ink.opacity;
+        }
+        const nextGel = popping ? state.gel! : gel;
+        const nextInk = popping ? state.ink! : ink;
+        for (let i = 0; i < state.gelMeshes.length; i++) state.gelMeshes[i].material = nextGel;
+        for (let i = 0; i < state.inkMeshes.length; i++) state.inkMeshes[i].material = nextInk;
+      }
+    }
     if (opacityRef) {
-      gel.opacity = (appearance.opacity ?? 0.72) * opacityRef.current;
-      ink.opacity = opacityRef.current;
+      const gelOpacity = (appearance.opacity ?? 0.72) * opacityRef.current;
+      if (gel) gel.opacity = gelOpacity;
+      if (ink) ink.opacity = opacityRef.current;
+      const state = popState.current;
+      if (state.gel) state.gel.opacity = gelOpacity;
+      if (state.ink) state.ink.opacity = opacityRef.current;
       // Faded out entirely: nobody sees the pose, so skip it.
       if (opacityRef.current <= 0) return;
     }
@@ -231,14 +333,14 @@ export default function Character({
       const pose = poseRef?.current ?? null;
       applyPose(live ? poseFilter.update(pose,delta) : pose,delta);
       if(live && (poseFilter.settling || applyPose.settling)) invalidate();
-    }
-    else {
-      if (retarget) retarget(playback?.current ?? 0);
-      else mixer.update(Math.min(delta, 0.05));
-      // Posing updates the bones' world matrices; clips and takes leave them to the render.
+    } else if (retarget) {
+      retarget(playback?.current ?? 0);
+    } else {
+      mixer.update(Math.min(delta, 0.05));
+      // Posing updates the bones' world matrices; clips leave them to the render.
       model.updateMatrixWorld();
     }
-    updateBounds();
+    if (updateBounds && model.visible) updateBounds();
   }, opacityRef ? 1 : 0);
   return <primitive object={model} dispose={null} />;
 }

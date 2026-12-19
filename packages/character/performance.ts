@@ -4,6 +4,12 @@ import { Euler, Matrix4, Quaternion, Vector3 } from 'three';
 import type { Bone, Object3D } from 'three';
 import type { CharacterPose, Triple } from '../pose/performance.ts';
 
+const ZERO: Triple = [0, 0, 0];
+const HEAD_PIVOT: Triple = [0, .6, 0];
+const ARM_R_PIVOT: Triple = [.26, -.86, 0];
+const ARM_L_PIVOT: Triple = [-.26, -.86, 0];
+const FOOT_PIVOT: Triple = [0, 0, .13];
+
 export function createPerformanceApplier(model: Object3D) {
   const bones = new Map<string, Bone>();
   model.traverse(o => { if ('isBone' in o && o.isBone) bones.set(o.name, o as Bone); });
@@ -13,9 +19,14 @@ export function createPerformanceApplier(model: Object3D) {
   const matrix = new Matrix4(), inverse = new Matrix4(), world = new Matrix4();
   const position = new Vector3(), offset = new Vector3(), scale = new Vector3(), rotation = new Quaternion(), euler = new Euler();
   let active = false;
-  function place(b: Bone, centre: Triple, angles: Triple, size: Triple, pivot: Triple = [0, 0, 0]) {
-    rotation.setFromEuler(euler.set(...angles.map(a => a * Math.PI / 180) as Triple, 'XYZ'));
-    scale.fromArray(size);
+  function place(b: Bone, centre: Triple, angles: Triple, sx: number, sy: number, sz: number, pivot: Triple = ZERO) {
+    rotation.setFromEuler(euler.set(
+      angles[0] * Math.PI / 180,
+      angles[1] * Math.PI / 180,
+      angles[2] * Math.PI / 180,
+      'XYZ',
+    ));
+    scale.set(sx, sy, sz);
     offset.fromArray(pivot).multiply(scale).applyQuaternion(rotation);
     position.fromArray(centre).sub(offset);
     matrix.compose(position, rotation, scale);
@@ -40,14 +51,12 @@ export function createPerformanceApplier(model: Object3D) {
     model.visible = true;
     Root.position.set(0, 0, 0); Root.quaternion.identity(); Root.scale.setScalar(1);
     Root.updateWorldMatrix(true, true);
-    place(Body, pose.body, pose.bodyRotation, pose.bodyScale);
-    place(Head, pose.head, pose.headRotation, [pose.headScale, pose.headScale, pose.headScale], [0, .6, 0]);
-    const handSize: Triple = [pose.handScale, pose.handScale, pose.handScale];
-    place(ArmR, pose.leftHand, [0, 0, 0], handSize, [.26, -.86, 0]);
-    place(ArmL, pose.rightHand, [0, 0, 0], handSize, [-.26, -.86, 0]);
-    const footSize: Triple = [pose.footScale, pose.footScale, pose.footScale];
-    place(FootR, pose.leftFoot, [0, 0, 0], footSize, [0, 0, .13]);
-    place(FootL, pose.rightFoot, [0, 0, 0], footSize, [0, 0, .13]);
+    place(Body, pose.body, pose.bodyRotation, pose.bodyScale[0], pose.bodyScale[1], pose.bodyScale[2]);
+    place(Head, pose.head, pose.headRotation, pose.headScale, pose.headScale, pose.headScale, HEAD_PIVOT);
+    place(ArmR, pose.leftHand, ZERO, pose.handScale, pose.handScale, pose.handScale, ARM_R_PIVOT);
+    place(ArmL, pose.rightHand, ZERO, pose.handScale, pose.handScale, pose.handScale, ARM_L_PIVOT);
+    place(FootR, pose.leftFoot, ZERO, pose.footScale, pose.footScale, pose.footScale, FOOT_PIVOT);
+    place(FootL, pose.rightFoot, ZERO, pose.footScale, pose.footScale, pose.footScale, FOOT_PIVOT);
     return true;
   };
 }

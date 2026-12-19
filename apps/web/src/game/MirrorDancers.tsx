@@ -1,8 +1,9 @@
-import { Component, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { Component, Suspense, useEffect, useMemo, useState } from 'react';
 import type { ReactNode, RefObject } from 'react';
 import { createPortal, useFrame, useThree } from '@react-three/fiber';
 import * as THREE from 'three';
 import Character from '../../../../packages/character/Character.tsx';
+import { patchRigidSkinning } from '../../../../packages/character/rigidSkinning.ts';
 import type { Pose, TrackCalibration } from '../../../../packages/pose/choreography.ts';
 import { DANCER_LOOKS } from '../../../../packages/stages/shared/Dancers.tsx';
 import { diagnostic } from '../diagnostics.ts';
@@ -48,10 +49,9 @@ class Quiet extends Component<{ children?: ReactNode }, { failed: boolean }> {
   render() { return this.state.failed ? null : this.props.children; }
 }
 
-interface MirrorDancerProps { id: number; session: GameSession; anchor: RefObject<THREE.Group | null>; }
+interface MirrorDancerProps { id: number; session: GameSession; anchor: RefObject<THREE.Group | null>; poseRef: RefObject<Pose | null>; }
 
-function MirrorDancer({ id, session, anchor }: MirrorDancerProps) {
-  const poseRef = useRef<Pose | null>(null);
+function MirrorDancer({ id, session, anchor, poseRef }: MirrorDancerProps) {
   const [calibration, setCalibration] = useState<TrackCalibration | null>(null);
   useFrame(() => {
     const c = session.live[id]?.calibration ?? null;
@@ -60,7 +60,7 @@ function MirrorDancer({ id, session, anchor }: MirrorDancerProps) {
   }, -1);
   return (
     <group ref={anchor} visible={false}>
-      {calibration && <Character poseRef={poseRef} calibration={calibration} appearance={LOOKS[id]} />}
+      {calibration && <Character poseRef={poseRef} calibration={calibration} appearance={LOOKS[id]} cutout />}
     </group>
   );
 }
@@ -69,10 +69,15 @@ export default function MirrorDancers({ session, view }: { session: GameSession;
   const gl = useThree((state) => state.gl);
   const scene = useMemo(() => new THREE.Scene(), []);
   const camera = useMemo(() => new THREE.OrthographicCamera(0, 1600, 0, -900, -1000, 1000), []);
-  const cutout = useMemo(() => new THREE.MeshBasicMaterial({ transparent: true, toneMapped: false }), []);
+  const cutout = useMemo(() => {
+    const material = new THREE.MeshBasicMaterial({ transparent: true, toneMapped: false });
+    patchRigidSkinning(material);
+    return material;
+  }, []);
   scene.overrideMaterial = cutout;
   useEffect(() => () => cutout.dispose(), [cutout]);
   const anchors = useMemo((): RefObject<THREE.Group | null>[] => Array.from({ length: session.playerCount }, () => ({ current: null })), [session]);
+  const poseRefs = useMemo((): RefObject<Pose | null>[] => Array.from({ length: session.playerCount }, () => ({ current: null })), [session]);
   const size = useMemo(() => new THREE.Vector2(), []);
 
   useFrame(() => {
@@ -82,28 +87,38 @@ export default function MirrorDancers({ session, view }: { session: GameSession;
     // The camera's frame (its size from any calibration), fitted under the strip.
     const input = session.live.find((p) => p.calibration)?.calibration;
     if (!input) return;
-    const area = { x: rect.x, y: rect.y + rect.top, w: rect.w, h: rect.h - rect.top };
-    const fit = Math.min(area.w / input.inputWidth, area.h / input.inputHeight);
+    const areaX = rect.x, areaY = rect.y + rect.top, areaW = rect.w, areaH = rect.h - rect.top;
+    const fit = Math.min(areaW / input.inputWidth, areaH / input.inputHeight);
     const dw = input.inputWidth * fit, dh = input.inputHeight * fit;
-    const dx = area.x + (area.w - dw) / 2, dy = area.y + (area.h - dh) / 2;
+    const dx = areaX + (areaW - dw) / 2, dy = areaY + (areaH - dh) / 2;
 
-    if (camera.right !== w || camera.bottom !== -h) {
-      camera.right = w;
-      camera.bottom = -h;
-      camera.updateProjectionMatrix();
-    }
-    gl.getSize(size);
-    const ac = gl.autoClear;
-    gl.autoClear = false;
-    gl.setScissorTest(true);
-    gl.setScissor((rect.x / w) * size.x, (1 - (rect.y + rect.h) / h) * size.y, (rect.w / w) * size.x, (rect.h / h) * size.y);
-    cutout.opacity = v.alpha;
+    let drawing = false;
+    let ac = false;
     // One player at a time, each in their own colour, and each whole over the last: players
     // standing in the same place shouldn't interleave.
-    anchors.forEach((anchor, id) => {
+    for (let id = 0; id < anchors.length; id++) {
       const calibration = session.live[id]?.calibration;
-      const a = anchor.current;
-      if (!a || !calibration) return;
+      const a = anchors[id].current;
+      if (!a || !calibration || !poseRefs[id].current) continue;
+      let hasVisible = false;
+      for (let c = 0; c < a.children.length; c++) {
+        if (a.children[c].visible) { hasVisible = true; break; }
+      }
+      if (!hasVisible) continue;
+      if (!drawing) {
+        if (camera.right !== w || camera.bottom !== -h) {
+          camera.right = w;
+          camera.bottom = -h;
+          camera.updateProjectionMatrix();
+        }
+        gl.getSize(size);
+        ac = gl.autoClear;
+        gl.autoClear = false;
+        gl.setScissorTest(true);
+        gl.setScissor((rect.x / w) * size.x, (1 - (rect.y + rect.h) / h) * size.y, (rect.w / w) * size.x, (rect.h / h) * size.y);
+        cutout.opacity = v.alpha;
+        drawing = true;
+      }
       // One character unit is the calibrated torso, over TORSO, in the frame's height; the
       // origin sits under the calibrated hip, on the floor.
       const unit = (calibration.torsoLength / TORSO) * dh;
@@ -111,19 +126,21 @@ export default function MirrorDancers({ session, view }: { session: GameSession;
       // Mirrored, like the setup preview.
       a.scale.set(-unit, unit, unit);
       cutout.color.set(PLAYERS[id].light).lerp(VEIL, v.dim);
-      anchors.forEach((other, i) => { if (other.current) other.current.visible = i === id; });
+      a.visible = true;
       gl.clearDepth();
       gl.render(scene, camera);
-    });
-    anchors.forEach((anchor) => { if (anchor.current) anchor.current.visible = false; });
-    gl.setScissorTest(false);
-    gl.autoClear = ac;
+      a.visible = false;
+    }
+    if (drawing) {
+      gl.setScissorTest(false);
+      gl.autoClear = ac;
+    }
   }, 2.05);
 
   return createPortal(
     <Quiet>
       <Suspense fallback={null}>
-        {anchors.map((anchor, id) => <MirrorDancer key={id} id={id} session={session} anchor={anchor} />)}
+        {anchors.map((anchor, id) => <MirrorDancer key={id} id={id} session={session} anchor={anchor} poseRef={poseRefs[id]} />)}
       </Suspense>
     </Quiet>,
     scene,
