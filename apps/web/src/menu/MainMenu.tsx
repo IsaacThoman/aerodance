@@ -334,15 +334,20 @@ export default function MainMenu({
   const live = () => !!props.current.visible && m.alpha > 0.3 && m.screen === m.next;
   // Lazy proxies keep songsPanel/transferPanel (and customSongs/zip/uqr/pairing) off the initial
   // main bundle; each loads on first visit to Settings or Transfer and opens immediately on resolve.
-  const songs = useMemo<SongsPanel>(() => {
+  // Reversible mount/dispose with a generation counter keeps StrictMode effect replays safe even
+  // while an import is in flight.
+  const songs = useMemo<SongsPanel & { mount: () => void }>(() => {
     let real: SongsPanel | null = null;
     let loading: Promise<void> | null = null;
     let isOpen = false;
     let disposed = false;
+    let gen = 0;
     const ensure = () => {
       if (real || loading || disposed) return;
+      const myGen = gen;
       loading = import('./songsPanel.ts').then(({ createSongsPanel }) => {
-        if (disposed) return;
+        if (disposed || myGen !== gen) return;
+        loading = null;
         real = createSongsPanel({
           layout: () => layoutRef.current,
           ui: (): CanvasUI<SongsWidget> => ui,
@@ -358,6 +363,7 @@ export default function MainMenu({
       });
     };
     return {
+      mount() { disposed = false; if (isOpen) ensure(); },
       open() { isOpen = true; if (real) real.open(); else ensure(); },
       close() { isOpen = false; real?.close(); },
       widgets: () => real?.widgets() ?? [],
@@ -366,21 +372,24 @@ export default function MainMenu({
       key: () => real?.key() ?? (isOpen ? 'loading' : ''),
       busy: () => real?.busy() ?? false,
       report: () => real?.report() ?? {},
-      dispose() { disposed = true; real?.dispose(); },
+      dispose() { disposed = true; gen++; loading = null; real?.dispose(); real = null; },
     };
   // One panel for the menu's life: ui is the same object every render.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [m]);
-  const transfer = useMemo<TransferPanel>(() => {
+  const transfer = useMemo<TransferPanel & { mount: () => void }>(() => {
     let real: TransferPanel | null = null;
     let loading: Promise<void> | null = null;
     let isOpen = false;
     let pendingOpenCode = '';
     let disposed = false;
+    let gen = 0;
     const ensure = () => {
       if (real || loading || disposed) return;
+      const myGen = gen;
       loading = import('./transferPanel.ts').then(({ createTransferPanel }) => {
-        if (disposed) return;
+        if (disposed || myGen !== gen) return;
+        loading = null;
         real = createTransferPanel({
           layout: () => layoutRef.current,
           ui: (): CanvasUI<TransferWidget> => ui,
@@ -391,6 +400,7 @@ export default function MainMenu({
       });
     };
     return {
+      mount() { disposed = false; if (isOpen) ensure(); },
       open(code?: string) {
         isOpen = true;
         if (real) real.open(code);
@@ -404,7 +414,7 @@ export default function MainMenu({
       key: () => real?.key() ?? (isOpen ? 'loading' : ''),
       busy: () => real?.busy() ?? false,
       report: () => real?.report() ?? {},
-      dispose() { disposed = true; real?.dispose(); },
+      dispose() { disposed = true; gen++; loading = null; real?.dispose(); real = null; },
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [m]);
@@ -610,8 +620,14 @@ export default function MainMenu({
     ui.invalidate();
   }, [visible, initialScreen, refocus, m, ui]);
 
-  useEffect(() => () => songs.dispose(), [songs]);
-  useEffect(() => () => transfer.dispose(), [transfer]);
+  useEffect(() => {
+    songs.mount();
+    return () => songs.dispose();
+  }, [songs]);
+  useEffect(() => {
+    transfer.mount();
+    return () => transfer.dispose();
+  }, [transfer]);
 
   return null;
 }
