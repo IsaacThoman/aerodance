@@ -71,7 +71,8 @@ export function getMixer(): Mixer {
   const unlock = () => resumeAudio(ctx);
   // After an interruption (a call), the audio waits for the player's next tap too: iOS may have
   // handed it to another app's music, which starting on our own would stop.
-  for (const type of ['pointerdown', 'pointerup', 'keydown', 'touchend']) window.addEventListener(type, unlock, true);
+  const unlockOpts: AddEventListenerOptions = { capture: true, passive: true };
+  for (const type of ['pointerdown', 'pointerup', 'keydown', 'touchend']) window.addEventListener(type, unlock, unlockOpts);
 
   applySound(loadSound());
   return mixer;

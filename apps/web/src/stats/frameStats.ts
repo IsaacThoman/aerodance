@@ -6,25 +6,38 @@
 /** Samples (frame times, pose ages, ...) taken at performance.now() times, kept for windowMs. */
 export class SampleWindow {
   windowMs: number;
-  times: number[] = [];
-  values: number[] = [];
+  private _times: number[] = [];
+  private _values: number[] = [];
+  private head = 0;
   constructor(windowMs: number) { this.windowMs = windowMs; }
 
   add(at: number, value: number) {
-    this.times.push(at);
-    this.values.push(value);
+    this._times.push(at);
+    this._values.push(value);
     this.prune(at);
   }
   /** Drops the samples older than the window at `now`. */
   prune(now: number) {
-    let drop = 0;
-    while (drop < this.times.length && now - this.times[drop] > this.windowMs) drop++;
-    if (!drop) return;
-    this.times.splice(0, drop);
-    this.values.splice(0, drop);
+    while (this.head < this._times.length && now - this._times[this.head] > this.windowMs) this.head++;
+    if (this.head === this._times.length) {
+      this._times.length = 0;
+      this._values.length = 0;
+      this.head = 0;
+    } else if (this.head >= 64 && this.head * 2 >= this._times.length) {
+      const keep = this._times.length - this.head;
+      for (let i = 0; i < keep; i++) {
+        this._times[i] = this._times[this.head + i];
+        this._values[i] = this._values[this.head + i];
+      }
+      this._times.length = keep;
+      this._values.length = keep;
+      this.head = 0;
+    }
   }
-  clear() { this.times.length = 0; this.values.length = 0; }
-  get size() { return this.values.length; }
+  clear() { this._times.length = 0; this._values.length = 0; this.head = 0; }
+  get times(): number[] { return this.head === 0 ? this._times : this._times.slice(this.head); }
+  get values(): number[] { return this.head === 0 ? this._values : this._values.slice(this.head); }
+  get size() { return this._values.length - this.head; }
 }
 
 /** The value below which a fraction p (0..1) of the samples fall (nearest rank); NaN for none. */

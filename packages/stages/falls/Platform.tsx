@@ -127,7 +127,13 @@ export function Platform() {
     const glow = new THREE.TorusGeometry(R + 0.64, 0.03, 6, 160);
     glow.rotateX(Math.PI / 2);
     glow.translate(0, -0.47, 0);
-    return { top, rim, step, rings: mergeGeometries([ring, ring2]), strips: mergeGeometries([strip, glow]), owned: [ring, ring2, strip, glow] };
+    const rings = mergeGeometries([ring, ring2]);
+    const strips = mergeGeometries([strip, glow]);
+    ring.dispose();
+    ring2.dispose();
+    strip.dispose();
+    glow.dispose();
+    return { top, rim, step, rings, strips };
   });
   const floorMap = useDisposable(makeFloorTexture);
   const mats = useDisposable(() => ({
@@ -266,8 +272,15 @@ export function taperedTube(points: THREE.Vector3[], r0: number, r1: number, rad
 
 const stripUv = (g: THREE.BufferGeometry) => {
   const n = g.index ? g.toNonIndexed() : g;
+  if (n !== g) g.dispose();
   n.deleteAttribute('uv');
   return n;
+};
+
+const mergeAndDispose = (list: THREE.BufferGeometry[]) => {
+  const merged = mergeGeometries(list);
+  list.forEach((g) => g.dispose());
+  return merged;
 };
 
 function buildFlowerSculpture() {
@@ -275,7 +288,7 @@ function buildFlowerSculpture() {
   const stem = taperedTube([V(0, 0, 0), V(0.18, 2.0, 0.05), V(-0.12, 4.2, 0.14), V(0.12, 6.5, 0.24)], 0.13, 0.06, 10, 32);
   const collar = new THREE.CylinderGeometry(0.22, 0.32, 0.25, 16);
   collar.translate(0, 0.12, 0);
-  const white = mergeGeometries([stripUv(stem), stripUv(collar)]);
+  const white = mergeAndDispose([stripUv(stem), stripUv(collar)]);
   // Two glossy leaves.
   const leaves: THREE.BufferGeometry[] = [];
   for (const [y, side, tilt] of [[1.7, 1, 0.7], [3.1, -1, 0.6]]) {
@@ -300,14 +313,16 @@ function buildFlowerSculpture() {
     p.translate(0, 0.16, -0.03);
     p.rotateX(-0.18);
     p.rotateZ((i / 7) * Math.PI * 2);
-    petals.push(p.index ? p.toNonIndexed() : p);
+    const flatPetal = p.index ? p.toNonIndexed() : p;
+    if (flatPetal !== p) p.dispose();
+    petals.push(flatPetal);
   }
   const ring = new THREE.TorusGeometry(0.38, 0.035, 8, 48);
   return {
     white,
-    leaves: mergeGeometries(leaves),
+    leaves: mergeAndDispose(leaves),
     hub,
-    petals: mergeGeometries(petals),
+    petals: mergeAndDispose(petals),
     ring,
   };
 }
@@ -399,8 +414,8 @@ export function FlowerBeds({ beds }: { beds: FlowerBed[] }) {
       mesh.setColorAt(i, col.set(b.c));
     });
     return {
-      rims: mergeGeometries(rims),
-      soil: mergeGeometries(soils),
+      rims: mergeAndDispose(rims),
+      soil: mergeAndDispose(soils),
       mesh,
       bloomGeo,
       bloomMat,

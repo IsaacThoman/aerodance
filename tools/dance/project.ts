@@ -142,12 +142,11 @@ export class DanceProject {
     await this.snapshot(saved);
     return saved;
   }
-  private async prune(history: History) {
+  private async prune(history: History, current: number) {
     const keep = new Set([...history.undo, ...history.redo].map(e => e.revision));
     history.undo = history.undo.slice(-HISTORY_LIMIT);
     history.ops = history.ops.slice(-OP_ID_LIMIT);
     const files = await readdir(this.meta('revisions')).catch(() => [] as string[]);
-    const current = (await this.read()).revision;
     for (const f of files) {
       const n = Number(f.replace('.json', ''));
       if (Number.isInteger(n) && n < current - HISTORY_LIMIT * 2 && !keep.has(n)) await rm(this.meta('revisions', f), { force: true });
@@ -190,7 +189,7 @@ export class DanceProject {
       history.undo.push({ revision: current.revision, label: label ?? describeOps(ops), at: saved.updatedAt });
       history.redo = [];
       if (opId) history.ops.push({ id: opId, digest, result });
-      await this.prune(history);
+      await this.prune(history, saved.revision);
       await this.saveHistory(history);
       return result;
     });
@@ -333,18 +332,21 @@ export async function initProject(dir: string, options: InitOptions = {}): Promi
   let durationMs = options.durationMs ?? 30_000;
   const dance = newDance({ dancers: options.dancers ?? 1, title: options.title ?? '', frame: video ? { width: video.width, height: video.height } : undefined, durationMs });
   dance.song.artist = options.artist ?? '';
+  let audioFile = options.audio ?? null, extracted: string | null = null;
   if (options.video && video) {
     log(`Video: ${video.width}x${video.height}, ${video.fps} fps, ${(video.durationMs / 1000).toFixed(1)} s (${video.codec})`);
     const ref = await project.addSource(options.video, 'video', { link: options.link });
-    const proxy = options.proxy ?? !['vp8', 'vp9', 'av1'].includes(video.codec) ? await videoProxy(project, options.video, ref.sha256, video.fps, log) : null;
+    const needProxy = options.proxy ?? !['vp8', 'vp9', 'av1'].includes(video.codec);
+    if (!audioFile && options.audioFromVideo !== false && video.hasAudio) {
+      audioFile = extracted = project.meta(`extracted-${process.pid}.wav`);
+      log('Extracting the video\'s audio as the song…');
+    }
+    const [proxy] = await Promise.all([
+      needProxy ? videoProxy(project, options.video, ref.sha256, video.fps, log) : Promise.resolve(null),
+      extracted ? extractAudio(options.video, extracted) : Promise.resolve(),
+    ]);
     dance.sources.video = { ...ref, width: video.width, height: video.height, fps: video.fps, durationMs: video.durationMs, startMs: 0, rate: 1, proxy };
     durationMs = video.durationMs;
-  }
-  let audioFile = options.audio ?? null, extracted: string | null = null;
-  if (!audioFile && options.audioFromVideo !== false && options.video && video?.hasAudio) {
-    audioFile = extracted = project.meta(`extracted-${process.pid}.wav`);
-    log('Extracting the video\'s audio as the song…');
-    await extractAudio(options.video, audioFile);
   }
   if (audioFile) {
     const ms = await probeAudioMs(audioFile);

@@ -5,7 +5,7 @@ import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.j
 import { beat, useDisposable } from '../shared/hooks.ts';
 import { patchClub } from './patch.ts';
 import { gelMaterial } from './gel.ts';
-import { arcTube, blobGeometry } from './geometry.ts';
+import { arcTube, blobGeometry, mergeAll } from './geometry.ts';
 import { FLOOR } from './layout.ts';
 import type { Vec3 } from '../catalog.ts';
 
@@ -17,6 +17,7 @@ const DJ_W = 1.45;
 const DJ_H = 2.3;
 const DJ_Z = BOOTH[2] - 0.6;
 const DESK_ARC = (130 * Math.PI) / 180;
+const DJ_HEAD = DJ_H * 0.74;
 
 const deskEmissive = /* glsl */ `
   vec3 l = vClubWorld - vec3(${BOOTH[0].toFixed(2)}, 0.0, ${BOOTH[2].toFixed(2)});
@@ -44,18 +45,74 @@ function deskAt(deg: number, r = DESK_R - 0.42): [x: number, z: number, yaw: num
   return [BOOTH[0] + Math.sin(a) * r, BOOTH[2] + Math.cos(a) * r, -a];
 }
 
-function makeDeskGeometry() {
+function makeBoothGeometry() {
   const start = -DESK_ARC / 2;
+  const front = new THREE.CylinderGeometry(DESK_R, DESK_R + 0.12, DESK_TOP - RISER_TOP, 64, 1, true, start, DESK_ARC)
+    .translate(BOOTH[0], (DESK_TOP + RISER_TOP) / 2, BOOTH[2]);
+  const top = new THREE.RingGeometry(DESK_R - 0.75, DESK_R + 0.06, 48, 1, 0, DESK_ARC)
+    .rotateX(-Math.PI / 2)
+    .rotateY(start - Math.PI / 2)
+    .translate(BOOTH[0], DESK_TOP, BOOTH[2]);
+  const riser = new THREE.CylinderGeometry(2.9, 3.0, RISER_TOP - FLOOR, 64, 1, false)
+    .translate(BOOTH[0], (RISER_TOP + FLOOR) / 2, BOOTH[2]);
+
+  const chromeParts: THREE.BufferGeometry[] = [
+    arcTube(DESK_R + 0.04, start, DESK_ARC, 0.05, DESK_TOP, 48).translate(BOOTH[0], 0, BOOTH[2]),
+    new THREE.TorusGeometry(2.92, 0.04, 6, 64).rotateX(Math.PI / 2).translate(BOOTH[0], RISER_TOP, BOOTH[2]),
+  ];
+  const deckParts: THREE.BufferGeometry[] = [];
+  const platterParts: THREE.BufferGeometry[] = [];
+  for (const deg of [-26, 26]) {
+    const [x, z, angle] = deskAt(deg);
+    deckParts.push(new RoundedBoxGeometry(1.0, 0.14, 0.8, 2, 0.05).translate(0, 0.05, 0).rotateY(angle).translate(x, DESK_TOP, z));
+    platterParts.push(new THREE.CylinderGeometry(0.37, 0.37, 0.06, 32).translate(0, 0.12, 0).rotateY(angle).translate(x, DESK_TOP, z));
+    chromeParts.push(new THREE.BoxGeometry(0.03, 0.03, 0.34).rotateY(0.5).translate(0.36, 0.19, -0.22).rotateY(angle).translate(x, DESK_TOP, z));
+  }
+
+  const [lx, lz] = deskAt(56);
+  // Lid on the far side from the DJ, its glowing logo facing the room.
+  const lidYaw = Math.atan2(lx - BOOTH[0], lz - DJ_Z);
+  const laptop = mergeAll([
+    new RoundedBoxGeometry(0.75, 0.035, 0.52, 2, 0.014).translate(0, 0.02, 0).rotateY(lidYaw).translate(lx, DESK_TOP, lz),
+    new RoundedBoxGeometry(0.75, 0.5, 0.03, 2, 0.012).translate(0, 0.25, 0).rotateX(0.25).translate(0, 0.03, 0.24).rotateY(lidYaw).translate(lx, DESK_TOP, lz),
+  ]);
+  const logo = new THREE.CircleGeometry(0.06, 20)
+    .translate(0, 0.27, 0.017)
+    .rotateX(0.25)
+    .translate(0, 0.03, 0.24)
+    .rotateY(lidYaw)
+    .translate(lx, DESK_TOP, lz);
+
+  const strobes = mergeAll([
+    new THREE.SphereGeometry(0.025, 6, 4).translate(0.34, 0.03, 0),
+    new THREE.SphereGeometry(0.025, 6, 4).translate(-0.34, 0.03, 0),
+  ]);
+
+  const headphones = mergeAll([
+    new THREE.TorusGeometry(0.62, 0.045, 8, 32, Math.PI).translate(0, DJ_HEAD, 0),
+    new THREE.CylinderGeometry(0.2, 0.2, 0.14, 20).rotateZ(Math.PI / 2).translate(-0.6, DJ_HEAD, 0),
+    new THREE.CylinderGeometry(0.2, 0.2, 0.14, 20).rotateZ(-Math.PI / 2).translate(0.6, DJ_HEAD, 0),
+  ]);
+
   return {
-    front: new THREE.CylinderGeometry(DESK_R, DESK_R + 0.12, DESK_TOP - RISER_TOP, 64, 1, true, start, DESK_ARC).translate(0, (DESK_TOP + RISER_TOP) / 2, 0),
-    top: new THREE.RingGeometry(DESK_R - 0.75, DESK_R + 0.06, 48, 1, 0, DESK_ARC).rotateX(-Math.PI / 2).rotateY(start - Math.PI / 2).translate(0, DESK_TOP, 0),
-    lip: arcTube(DESK_R + 0.04, start, DESK_ARC, 0.05, DESK_TOP, 48),
-    riser: new THREE.CylinderGeometry(2.9, 3.0, RISER_TOP - FLOOR, 64, 1, false).translate(0, (RISER_TOP + FLOOR) / 2, 0),
-    riserRim: new THREE.TorusGeometry(2.92, 0.04, 6, 64).rotateX(Math.PI / 2).translate(0, RISER_TOP, 0),
+    front,
+    top,
+    riser,
+    chrome: mergeAll(chromeParts),
+    decks: mergeAll(deckParts),
+    platters: mergeAll(platterParts),
+    mixer: new RoundedBoxGeometry(0.6, 0.2, 0.62, 2, 0.05).translate(BOOTH[0], DESK_TOP + 0.08, BOOTH[2] + DESK_R - 0.42),
+    laptop,
+    logo,
+    strobes,
+    blob: blobGeometry(24),
+    visor: new THREE.CapsuleGeometry(0.13, 0.6, 4, 12).rotateZ(Math.PI / 2).scale(1, 0.9, 0.5),
+    headphones,
+    hand: new THREE.SphereGeometry(0.16, 16, 12),
   };
 }
 
-interface TurntableProps {
+interface TurntableStrobeProps {
   parts: BoothParts;
   x: number;
   z: number;
@@ -64,23 +121,13 @@ interface TurntableProps {
   flip: number;
 }
 
-function Turntable({ parts, x, z, angle, flip }: TurntableProps) {
-  const platter = useRef<THREE.Group>(null);
+function TurntableStrobe({ parts, x, z, angle, flip }: TurntableStrobeProps) {
+  const strobe = useRef<THREE.Mesh>(null);
   useFrame((_, delta) => {
-    if (!platter.current) return;
-    platter.current.rotation.y -= delta * 3.6 * flip;
+    if (!strobe.current) return;
+    strobe.current.rotation.y -= delta * 3.6 * flip;
   });
-  return (
-    <group position={[x, DESK_TOP, z]} rotation={[0, angle, 0]}>
-      <mesh geometry={parts.geo.deck} material={parts.mats.deck} position={[0, 0.05, 0]} />
-      <group ref={platter} position={[0, 0.12, 0]}>
-        <mesh geometry={parts.geo.platter} material={parts.mats.platter} />
-        <mesh geometry={parts.geo.strobe} material={parts.mats.strobe} position={[0.34, 0.03, 0]} />
-        <mesh geometry={parts.geo.strobe} material={parts.mats.strobe} position={[-0.34, 0.03, 0]} />
-      </group>
-      <mesh geometry={parts.geo.arm} material={parts.mats.chrome} position={[0.36, 0.19, -0.22]} rotation={[0, 0.5, 0]} />
-    </group>
-  );
+  return <mesh ref={strobe} geometry={parts.geo.strobes} material={parts.mats.strobe} position={[x, DESK_TOP + 0.12, z]} rotation={[0, angle, 0]} />;
 }
 
 function DJ({ parts }: { parts: BoothParts }) {
@@ -101,16 +148,13 @@ function DJ({ parts }: { parts: BoothParts }) {
     const hype = beat.bar % 2 === 1 ? 1 : 0;
     handR.current.position.set(0.8, DESK_TOP + 0.15 + hype * (0.75 + 0.3 * p), 0.7 - hype * 0.3);
   });
-  const head = DJ_H * 0.74;
   return (
     <group position={[BOOTH[0], 0, DJ_Z]}>
       <group ref={body}>
         <mesh geometry={parts.geo.blob} material={parts.mats.dj} scale={[DJ_W, DJ_H, DJ_W * 0.9]} />
         {/* Visor shades and headphones. */}
-        <mesh geometry={parts.geo.visor} material={parts.mats.visor} position={[0, head, 0.5]} />
-        <mesh geometry={parts.geo.band} material={parts.mats.white} position={[0, head, 0]} />
-        <mesh geometry={parts.geo.cup} material={parts.mats.white} position={[-0.6, head, 0]} rotation={[0, 0, Math.PI / 2]} />
-        <mesh geometry={parts.geo.cup} material={parts.mats.white} position={[0.6, head, 0]} rotation={[0, 0, -Math.PI / 2]} />
+        <mesh geometry={parts.geo.visor} material={parts.mats.visor} position={[0, DJ_HEAD, 0.5]} />
+        <mesh geometry={parts.geo.headphones} material={parts.mats.white} />
       </group>
       <mesh ref={handL} geometry={parts.geo.hand} material={parts.mats.dj} />
       <mesh ref={handR} geometry={parts.geo.hand} material={parts.mats.dj} />
@@ -157,22 +201,7 @@ function makeParts() {
     visor: new THREE.MeshPhysicalMaterial({ color: '#05060f', roughness: 0.05, metalness: 0.4, clearcoat: 1, envMapIntensity: 2 }),
     white: new THREE.MeshPhysicalMaterial({ color: '#f4f8ff', roughness: 0.2, clearcoat: 1 }),
   };
-  const geo = {
-    ...makeDeskGeometry(),
-    deck: new RoundedBoxGeometry(1.0, 0.14, 0.8, 2, 0.05),
-    platter: new THREE.CylinderGeometry(0.37, 0.37, 0.06, 32),
-    strobe: new THREE.SphereGeometry(0.025, 6, 4),
-    arm: new THREE.BoxGeometry(0.03, 0.03, 0.34),
-    mixer: new RoundedBoxGeometry(0.6, 0.2, 0.62, 2, 0.05),
-    laptopBase: new RoundedBoxGeometry(0.75, 0.035, 0.52, 2, 0.014),
-    lid: new RoundedBoxGeometry(0.75, 0.5, 0.03, 2, 0.012),
-    blob: blobGeometry(24),
-    visor: new THREE.CapsuleGeometry(0.13, 0.6, 4, 12).rotateZ(Math.PI / 2).scale(1, 0.9, 0.5),
-    band: new THREE.TorusGeometry(0.62, 0.045, 8, 32, Math.PI),
-    cup: new THREE.CylinderGeometry(0.2, 0.2, 0.14, 20),
-    hand: new THREE.SphereGeometry(0.16, 16, 12),
-    logo: new THREE.CircleGeometry(0.06, 20),
-  };
+  const geo = makeBoothGeometry();
   return { mats, geo };
 }
 
@@ -181,31 +210,22 @@ type BoothParts = ReturnType<typeof makeParts>;
 export default function DJBooth() {
   const parts = useDisposable(makeParts);
   const { mats, geo } = parts;
-  const [lx, lz] = deskAt(56);
-  // Lid on the far side from the DJ, its glowing logo facing the room.
-  const lidYaw = Math.atan2(lx - BOOTH[0], lz - DJ_Z);
 
   return (
     <group>
-      <mesh geometry={geo.riser} material={mats.riser} position={[BOOTH[0], 0, BOOTH[2]]} receiveShadow />
-      <mesh geometry={geo.riserRim} material={mats.chrome} position={[BOOTH[0], 0, BOOTH[2]]} />
-      <group position={[BOOTH[0], 0, BOOTH[2]]}>
-        <mesh geometry={geo.front} material={mats.desk} />
-        <mesh geometry={geo.top} material={mats.top} />
-        <mesh geometry={geo.lip} material={mats.chrome} />
-      </group>
+      <mesh geometry={geo.riser} material={mats.riser} receiveShadow />
+      <mesh geometry={geo.front} material={mats.desk} />
+      <mesh geometry={geo.top} material={mats.top} />
+      <mesh geometry={geo.chrome} material={mats.chrome} />
+      <mesh geometry={geo.decks} material={mats.deck} />
+      <mesh geometry={geo.platters} material={mats.platter} />
+      <mesh geometry={geo.mixer} material={mats.mixer} />
+      <mesh geometry={geo.laptop} material={mats.lid} />
+      <mesh geometry={geo.logo} material={mats.logo} />
       {[-26, 26].map((deg, i) => {
         const [x, z, a] = deskAt(deg);
-        return <Turntable key={deg} parts={parts} x={x} z={z} angle={a} flip={i ? -1 : 1} />;
+        return <TurntableStrobe key={deg} parts={parts} x={x} z={z} angle={a} flip={i ? -1 : 1} />;
       })}
-      <mesh geometry={geo.mixer} material={mats.mixer} position={[BOOTH[0], DESK_TOP + 0.08, BOOTH[2] + DESK_R - 0.42]} />
-      <group position={[lx, DESK_TOP, lz]} rotation={[0, lidYaw, 0]}>
-        <mesh geometry={geo.laptopBase} material={mats.lid} position={[0, 0.02, 0]} />
-        <group position={[0, 0.03, 0.24]} rotation={[0.25, 0, 0]}>
-          <mesh geometry={geo.lid} material={mats.lid} position={[0, 0.25, 0]} />
-          <mesh geometry={geo.logo} material={mats.logo} position={[0, 0.27, 0.017]} />
-        </group>
-      </group>
       <DJ parts={parts} />
     </group>
   );

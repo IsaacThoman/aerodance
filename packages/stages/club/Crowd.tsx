@@ -101,7 +101,11 @@ export default function Crowd() {
 
   useLayoutEffect(() => {
     const bm = bodies.current;
-    if (!bm) return;
+    const em = eyes.current;
+    if (!bm || !em) return;
+    bm.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    // Bodies and eyes share the exact same per-instance transform buffer: one matrix write and one GPU upload.
+    em.instanceMatrix = bm.instanceMatrix;
     blobs.forEach((b, i) => bm.setColorAt(i, b.color));
     if (bm.instanceColor) bm.instanceColor.needsUpdate = true;
   }, [blobs]);
@@ -138,10 +142,8 @@ export default function Crowd() {
       s.set(sc * (1 + (1 - sy) * 0.6), sc * sy, sc * (1 + (1 - sy) * 0.6));
       m.compose(p, q, s);
       bm.setMatrixAt(i, m);
-      em.setMatrixAt(i, m);
     }
     bm.instanceMatrix.needsUpdate = true;
-    em.instanceMatrix.needsUpdate = true;
   });
 
   return (

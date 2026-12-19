@@ -88,6 +88,7 @@ export function buildLights(ctx: AeroContext) {
   Object.assign(sunL.shadow.camera, { left: -340, right: 340, top: 340, bottom: -340, near: 1, far: 1700 });
   sunL.shadow.bias = -0.0004; sunL.shadow.normalBias = 0.6;
   root.add(sunL, sunL.target);
+  return sunL;
 }
 
 /* ------------------------------------------------------------------ clouds */
@@ -134,8 +135,8 @@ const cloudFS = `
   }`;
 
 export interface Clouds {
-  /** Fades nearby clouds, thickens the fog inside cloud banks. */
-  update(dt: number, camera: THREE.Camera): void;
+  /** Fades nearby clouds, thickens the fog inside cloud banks, culls and depth-sorts visible sprites. */
+  update(dt: number, camera: THREE.Camera, frustum: THREE.Frustum, reflectActive: boolean): void;
   /** 0..1, how deep the camera is inside a cloud bank. */
   readonly amount: number;
 }
@@ -182,13 +183,19 @@ export function buildClouds(ctx: AeroContext, path: FlightPath): Clouds {
   const mesh = new THREE.Mesh(geo, mat);
   mesh.frustumCulled = false;
   root.add(mesh);
-  // Sorted back to front each frame, as three.js would sort separate sprites.
-  const order = new DepthOrder(n), fwd = new THREE.Vector3();
+  // Sorted back to front each frame, as three.js would sort separate sprites, and conservatively
+  // sphere-culled against the camera frustum (plus its lake-mirrored copy when reflecting).
+  const WATER_Y = 0.4;
+  const radii = new Float32Array(n);
+  for (let i = 0; i < n; i++) radii[i] = Math.max(src.b[i * 4], src.b[i * 4 + 1]) * Math.SQRT1_2 + 2;
+  const order = new DepthOrder(n), fwd = new THREE.Vector3(), sphere = new THREE.Sphere();
+  const visible = new Uint32Array(n), prevVisible = new Uint32Array(n);
+  let prevCount = -1;
 
   let cloudAmt = 0;
   return {
     get amount() { return cloudAmt; },
-    update(dt, camera) {
+    update(dt, camera, frustum, reflectActive) {
       let ca = 0; for (const c of CLUSTERS) ca = Math.max(ca, sstep(c.r * 1.25, c.r * 0.35, c.p.distanceTo(camera.position)));
       cloudAmt += (ca - cloudAmt) * Math.min(1, dt * 3);
       fog.density = FOG_DENSITY + cloudAmt * 0.011; fog.color.copy(FOG_BASE).lerp(FOG_WHITE, cloudAmt);
@@ -196,14 +203,38 @@ export function buildClouds(ctx: AeroContext, path: FlightPath): Clouds {
       if (!mesh.visible) return;
       camera.getWorldDirection(fwd);
       const e = camera.position;
-      if (order.update(src.a, 4, 0, e.x, e.y, e.z, fwd.x, fwd.y, fwd.z)) {
+      order.update(src.a, 4, 0, e.x, e.y, e.z, fwd.x, fwd.y, fwd.z);
+      const ord = order.order;
+      let count = 0;
+      let same = true;
+      for (let i = 0; i < n; i++) {
+        const idx = ord[i], k = idx * 4;
+        const x = src.a[k], y = src.a[k + 1], z = src.a[k + 2];
+        sphere.radius = radii[idx];
+        sphere.center.set(x, y, z);
+        let inView = frustum.intersectsSphere(sphere);
+        if (!inView && reflectActive) {
+          sphere.center.y = 2 * WATER_Y - y;
+          inView = frustum.intersectsSphere(sphere);
+        }
+        if (!inView) continue;
+        if (same && (count >= prevCount || prevVisible[count] !== idx)) same = false;
+        visible[count++] = idx;
+      }
+      if (same && count === prevCount) return;
+      prevCount = count;
+      geo.instanceCount = count;
+      if (count > 0) {
         const da = a.array as Float32Array, db = b.array as Float32Array;
-        for (let i = 0; i < n; i++) {
-          const k = order.order[i] * 4, j = i * 4;
+        for (let i = 0; i < count; i++) {
+          const idx = visible[i];
+          prevVisible[i] = idx;
+          const k = idx * 4, j = i * 4;
           da[j] = src.a[k]; da[j + 1] = src.a[k + 1]; da[j + 2] = src.a[k + 2]; da[j + 3] = src.a[k + 3];
           db[j] = src.b[k]; db[j + 1] = src.b[k + 1]; db[j + 2] = src.b[k + 2]; db[j + 3] = src.b[k + 3];
         }
-        a.needsUpdate = true; b.needsUpdate = true;
+        a.clearUpdateRanges(); a.addUpdateRange(0, count * 4); a.needsUpdate = true;
+        b.clearUpdateRanges(); b.addUpdateRange(0, count * 4); b.needsUpdate = true;
       }
     },
   };

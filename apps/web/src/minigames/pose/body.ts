@@ -121,16 +121,17 @@ export class OneEuro {
     }
     const dt = (at - this.at) / 1000;
     this.at = at;
-    const alpha = (cutoff: number) => 1 / (1 + 1 / (2 * Math.PI * cutoff * dt));
     const { minCutoff, beta, dCutoff } = this.settings;
-    this.velocity += ((sample - this.value) / dt - this.velocity) * alpha(dCutoff);
-    this.value += (sample - this.value) * alpha(minCutoff + beta * Math.abs(this.velocity));
+    const tau = 2 * Math.PI * dt;
+    const ad = 1 / (1 + 1 / (tau * dCutoff));
+    this.velocity += ((sample - this.value) / dt - this.velocity) * ad;
+    const a = 1 / (1 + 1 / (tau * (minCutoff + beta * Math.abs(this.velocity))));
+    this.value += (sample - this.value) * a;
     return this.value;
   }
 }
 
 const zero = (): BodyPoint => ({ x: 0, y: 0, z: 0 });
-const mid = (p: readonly Landmark[], a: number, b: number) => ({ x: (p[a].x + p[b].x) / 2, y: (p[a].y + p[b].y) / 2 });
 const sure = (j: Landmark) => j.confidence === null || j.confidence >= SURE;
 
 /** A blank pose for player id (not present, not calibrated). */
@@ -169,13 +170,19 @@ export function createPoseFollower(id: number, { body: bodyFilter = BODY_FILTER,
     body: Array.from({ length: COUNT }, () => [new OneEuro(bodyFilter), new OneEuro(bodyFilter), new OneEuro(bodyFilter)]),
     offset: [new OneEuro(bodyFilter), new OneEuro(bodyFilter), new OneEuro(bodyFilter)],
   };
-  // Per landmark: its last sure place (image space) and when.
-  const held: ({ x: number; y: number; z: number; at: number } | undefined)[] = [];
+  // Per landmark: its last sure place (image space) and when, plus a scratch working copy.
+  const held = Array.from({ length: COUNT }, () => ({ x: 0, y: 0, z: 0, at: -Infinity }));
+  const work = Array.from({ length: COUNT }, zero);
   let lastSeen = -Infinity;
 
   const reset = () => {
-    for (const group of [...filters.screen, ...filters.body, filters.offset]) for (const f of group) f.reset();
-    held.length = 0;
+    for (let i = 0; i < COUNT; i++) {
+      const s = filters.screen[i], b = filters.body[i];
+      s[0].reset(); s[1].reset();
+      b[0].reset(); b[1].reset(); b[2].reset();
+      held[i].at = -Infinity;
+    }
+    filters.offset[0].reset(); filters.offset[1].reset(); filters.offset[2].reset();
     pose.samples = 0;
   };
 
@@ -197,14 +204,25 @@ export function createPoseFollower(id: number, { body: bodyFilter = BODY_FILTER,
       if (capturedAt - lastSeen > 3000) reset();
       lastSeen = Math.max(lastSeen, capturedAt);
       const aspect = input.width / input.height;
-      const landmarks = raw.map((j, i) => {
-        if (sure(j)) { held[i] = { x: j.x, y: j.y, z: j.z, at: capturedAt }; return j; }
+      for (let i = 0; i < COUNT; i++) {
+        const j = raw[i];
         const h = held[i];
-        return h && capturedAt - h.at <= HOLD_MS ? { ...j, x: h.x, y: h.y, z: h.z } : j;
-      });
-      const hip = mid(landmarks, 23, 24), shoulders = mid(landmarks, 11, 12);
-      const liveTorso = Math.max(0.02, Math.hypot((shoulders.x - hip.x) * aspect, shoulders.y - hip.y));
-      if (!calibration && !estimate) estimate = { torso: liveTorso, hip };
+        const w = work[i];
+        if (sure(j)) {
+          h.x = j.x; h.y = j.y; h.z = j.z; h.at = capturedAt;
+          w.x = j.x; w.y = j.y; w.z = j.z;
+        } else if (capturedAt - h.at <= HOLD_MS) {
+          w.x = h.x; w.y = h.y; w.z = h.z;
+        } else {
+          w.x = j.x; w.y = j.y; w.z = j.z;
+        }
+      }
+      const hipX = (work[23].x + work[24].x) / 2;
+      const hipY = (work[23].y + work[24].y) / 2;
+      const shX = (work[11].x + work[12].x) / 2;
+      const shY = (work[11].y + work[12].y) / 2;
+      const liveTorso = Math.max(0.02, Math.hypot((shX - hipX) * aspect, shY - hipY));
+      if (!calibration && !estimate) estimate = { torso: liveTorso, hip: { x: hipX, y: hipY } };
       if (estimate) estimate.torso += (liveTorso - estimate.torso) * 0.05;
       const torso = calibration?.torsoLength ?? estimate!.torso;
       const base = calibration?.baseHip ?? estimate!.hip;
@@ -212,23 +230,23 @@ export function createPoseFollower(id: number, { body: bodyFilter = BODY_FILTER,
       pose.torso = torso;
       // (Updated in place: four players' poses 30 times a second shouldn't make garbage.)
       for (let i = 0; i < COUNT; i++) {
-        const j = landmarks[i];
+        const j = work[i];
         const [sx, sy] = filters.screen[i], [bx, by, bz] = filters.body[i];
         const screen = pose.screen[i], body = pose.body[i], velocity = pose.velocity[i];
         screen.x = sx.next(1 - j.x, capturedAt);
         screen.y = sy.next(j.y, capturedAt);
-        body.x = bx.next(((hip.x - j.x) * aspect) / torso, capturedAt);
-        body.y = by.next((hip.y - j.y) / torso, capturedAt);
+        body.x = bx.next(((hipX - j.x) * aspect) / torso, capturedAt);
+        body.y = by.next((hipY - j.y) / torso, capturedAt);
         body.z = bz.next((-j.z * aspect) / torso, capturedAt);
         velocity.x = bx.velocity; velocity.y = by.velocity; velocity.z = bz.velocity;
         pose.jointConfidence[i] = raw[i].confidence ?? 1;
       }
       const [ox, oy] = filters.offset;
-      pose.offset.x = ox.next(((base.x - hip.x) * aspect) / torso, capturedAt);
-      pose.offset.y = oy.next((base.y - hip.y) / torso, capturedAt);
+      pose.offset.x = ox.next(((base.x - hipX) * aspect) / torso, capturedAt);
+      pose.offset.y = oy.next((base.y - hipY) / torso, capturedAt);
       pose.offsetVelocity.x = ox.velocity;
       pose.offsetVelocity.y = oy.velocity;
-      pose.confidence = [11, 12, 23, 24].reduce((sum, i) => sum + (raw[i].confidence ?? 1), 0) / 4;
+      pose.confidence = ((raw[11].confidence ?? 1) + (raw[12].confidence ?? 1) + (raw[23].confidence ?? 1) + (raw[24].confidence ?? 1)) / 4;
       pose.capturedAt = Math.max(pose.capturedAt, capturedAt);
       pose.samples++;
     },
@@ -236,7 +254,11 @@ export function createPoseFollower(id: number, { body: bodyFilter = BODY_FILTER,
       pose.present = now - lastSeen <= PRESENT_MS;
       pose.ageMs = now - pose.capturedAt;
       if (!pose.present) {
-        for (const v of [...pose.velocity, pose.offsetVelocity]) { v.x = 0; v.y = 0; v.z = 0; }
+        for (let i = 0; i < COUNT; i++) {
+          const v = pose.velocity[i];
+          v.x = 0; v.y = 0; v.z = 0;
+        }
+        pose.offsetVelocity.x = 0; pose.offsetVelocity.y = 0; pose.offsetVelocity.z = 0;
       }
     },
   };

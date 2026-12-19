@@ -116,8 +116,13 @@ export class BalloonPop {
     popSeed: { value: new Vector3() },
   };
 
+  /** True while the tear/scraps animation is active (`popTime >= 0`). */
+  get active(): boolean {
+    return this.uniforms.popTime.value >= 0;
+  }
+
   /** Seconds since the puncture; negative while whole. Each new pop tears from a fresh spot. */
-  update(t: number) {
+  update(t: number): boolean {
     const time = this.uniforms.popTime;
     if (t >= 0 && time.value < 0) {
       // Somewhere on the front of the chest.
@@ -125,12 +130,13 @@ export class BalloonPop {
       this.uniforms.popSeed.value.set(Math.random(), Math.random(), Math.random()).multiplyScalar(20);
     }
     time.value = t;
+    return t >= 0;
   }
 
   /** Patches a material of the dancer to tear; the gel (`skin`) also shows its inside. */
   extend(material: Material, skin: boolean) {
     // Programs are cached by this key, so a popping dancer's must not match anyone else's.
-    const key = `${material.customProgramCacheKey()}|balloon-pop`;
+    const key = `${material.customProgramCacheKey()}|balloon-pop${skin ? '-skin' : ''}`;
     const base = material.onBeforeCompile.bind(material);
     if (skin) material.side = DoubleSide;
     material.onBeforeCompile = (shader, renderer) => {

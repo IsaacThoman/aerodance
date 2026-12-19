@@ -27,6 +27,16 @@ export const LIMBS: readonly Limb[] = [
 ];
 export const TOTAL_WEIGHT = LIMBS.reduce((n, l) => n + l.weight, 0);
 
+/** Pre-normalized limb endpoints: joint indices into MediaPipe pose-33, with -1 for a single joint. */
+export interface FlatLimb { readonly a0: number; readonly a1: number; readonly b0: number; readonly b1: number; readonly weight: number; }
+export const FLAT_LIMBS: readonly FlatLimb[] = LIMBS.map((limb) => ({
+  a0: typeof limb.a === 'number' ? limb.a : limb.a[0],
+  a1: typeof limb.a === 'number' ? -1 : limb.a[1],
+  b0: typeof limb.b === 'number' ? limb.b : limb.b[0],
+  b1: typeof limb.b === 'number' ? -1 : limb.b[1],
+  weight: limb.weight,
+}));
+
 /**
  * A live joint below this confidence counts as untracked. It's well below the bundles' sampling
  * threshold (0.5) because an untracked limb scores 0, which costs more than one the tracker is
@@ -37,48 +47,57 @@ export const TOTAL_WEIGHT = LIMBS.reduce((n, l) => n + l.weight, 0);
  */
 export const MIN_CONFIDENCE = 0.1;
 
-const joints = (end: LimbEnd): readonly number[] => (typeof end === 'number' ? [end] : end);
-const point = (landmarks: readonly Landmark[], end: LimbEnd) => {
-  const ids = joints(end);
-  let x = 0, y = 0;
-  for (const i of ids) { x += landmarks[i].x; y += landmarks[i].y; }
-  return { x: x / ids.length, y: y / ids.length };
-};
-
 // Compared in the steps recordings store confidence in (254ths), so a replay counts the same joints.
 const MIN_CONFIDENCE_STEP = quantizeConfidence(MIN_CONFIDENCE);
 /** Live joints are usable unless the tracker is nearly sure they're wrong; unknown (null) confidence is trusted. */
-export const liveUsable = (landmarks: readonly Landmark[]) => landmarks.map((j) => {
-  const c = j.confidence;
-  return c === null || quantizeConfidence(c) >= MIN_CONFIDENCE_STEP;
-});
+export const liveUsable = (landmarks: readonly Landmark[]) => {
+  const n = landmarks.length;
+  const out = new Array<boolean>(n);
+  for (let i = 0; i < n; i++) {
+    const c = landmarks[i].confidence;
+    out[i] = c === null || quantizeConfidence(c) >= MIN_CONFIDENCE_STEP;
+  }
+  return out;
+};
 
 /**
  * Unit direction per limb, or null where either end is unusable or degenerate.
  * aspect: image width / height, so x and y share units.
  */
 export function limbDirections(landmarks: readonly Landmark[], aspect: number, usable: readonly boolean[]): LimbDirections {
-  return LIMBS.map((limb) => {
-    if (![...joints(limb.a), ...joints(limb.b)].every((i) => usable[i])) return null;
-    const a = point(landmarks, limb.a);
-    const b = point(landmarks, limb.b);
-    const dx = (b.x - a.x) * aspect;
-    const dy = b.y - a.y;
+  const n = FLAT_LIMBS.length;
+  const out: LimbDirections = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const { a0, a1, b0, b1 } = FLAT_LIMBS[i];
+    if (!usable[a0] || (a1 >= 0 && !usable[a1]) || !usable[b0] || (b1 >= 0 && !usable[b1])) {
+      out[i] = null;
+      continue;
+    }
+    const ax = a1 >= 0 ? (landmarks[a0].x + landmarks[a1].x) / 2 : landmarks[a0].x;
+    const ay = a1 >= 0 ? (landmarks[a0].y + landmarks[a1].y) / 2 : landmarks[a0].y;
+    const bx = b1 >= 0 ? (landmarks[b0].x + landmarks[b1].x) / 2 : landmarks[b0].x;
+    const by = b1 >= 0 ? (landmarks[b0].y + landmarks[b1].y) / 2 : landmarks[b0].y;
+    const dx = (bx - ax) * aspect;
+    const dy = by - ay;
     const len = Math.hypot(dx, dy);
-    return len > 1e-4 ? [dx / len, dy / len] : null;
-  });
+    out[i] = len > 1e-4 ? [dx / len, dy / len] : null;
+  }
+  return out;
 }
 
 /** Blend two direction sets (alpha from a to b); a limb missing on either side stays missing. */
 export function lerpDirections(a: LimbDirections, b: LimbDirections, alpha: number): LimbDirections {
-  return a.map((da, i) => {
-    const db = b[i];
-    if (!da || !db) return null;
+  const n = a.length;
+  const out: LimbDirections = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const da = a[i], db = b[i];
+    if (!da || !db) { out[i] = null; continue; }
     const x = da[0] + (db[0] - da[0]) * alpha;
     const y = da[1] + (db[1] - da[1]) * alpha;
     const len = Math.hypot(x, y);
-    return len > 1e-6 ? [x / len, y / len] : null;
-  });
+    out[i] = len > 1e-6 ? [x / len, y / len] : null;
+  }
+  return out;
 }
 
 export const angleBetween = (a: Direction, b: Direction) => Math.acos(Math.max(-1, Math.min(1, a[0] * b[0] + a[1] * b[1])));

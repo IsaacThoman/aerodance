@@ -31,9 +31,10 @@
   };
 
   // Saved scores and settings live in localStorage, which WebKit may clear. The app keeps a copy of
-  // every aerodance* key: keys the page has lost come back from it here, before the game reads
-  // them (never over a key the page still has), and every change is sent to the app.
-  const ours = k => typeof k === 'string' && k.startsWith('aerodance');
+  // every aerodance* key (except the recomputable base64 song-ZIP cache 'aerodance-app-songs'):
+  // keys the page has lost come back from it here, before the game reads them (never over a key the
+  // page still has), and every change is sent to the app.
+  const ours = k => typeof k === 'string' && k.startsWith('aerodance') && k !== 'aerodance-app-songs';
   try {
     const saved = start.saved ?? {}, restored = Object.keys(saved).filter(k => ours(k) && localStorage.getItem(k) === null);
     for (const k of restored) localStorage.setItem(k, saved[k]);
@@ -111,13 +112,33 @@
 
   // Tell the app which screen is showing, for the remote's status line.
   const KEYS = ['menuScreen', 'menuReady', 'songScreen', 'songReady', 'gamePhase', 'resultsScreen', 'connectOpen', 'stage'];
+  const ATTRS = KEYS.map(k => 'data-' + k.replace(/[A-Z]/g, c => '-' + c.toLowerCase()));
   let sent = '';
-  setInterval(() => {
-    const d = canvas()?.dataset ?? {};
+  const sendPage = el => {
+    const d = el?.dataset ?? {};
     const page = Object.fromEntries(KEYS.filter(k => d[k] !== undefined && d[k] !== '').map(k => [k, d[k]]));
     const json = JSON.stringify(page);
     if (json !== sent) { sent = json; post({ page }); }
-  }, 250);
+  };
+  if (typeof MutationObserver === 'function') {
+    let watching = null;
+    const watchCanvas = el => {
+      if (!el || el === watching) return false;
+      watching = el;
+      new MutationObserver(() => sendPage(el)).observe(el, { attributes: true, attributeFilter: ATTRS });
+      sendPage(el);
+      return true;
+    };
+    const attach = () => {
+      if (watchCanvas(canvas()) || !document.body) return;
+      const finder = new MutationObserver(() => {
+        if (watchCanvas(canvas())) finder.disconnect();
+      });
+      finder.observe(document.body, { childList: true, subtree: true });
+    };
+    if (document.readyState === 'loading') addEventListener('DOMContentLoaded', attach, { once: true });
+    else attach();
+  }
 
   // With a --report URL (scripts/ios.ts --report): the frame rate, JavaScript time and draw calls
   // per frame, sent to the Mac every two seconds.

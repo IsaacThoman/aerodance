@@ -6,6 +6,7 @@
 #import <OpenGLES/ES3/gl.h>
 #import <OpenGLES/ES3/glext.h>
 #include <array>
+#include <os/lock.h>
 
 /** A 2D canvas's pixels: premultiplied RGBA8, rows top to bottom. */
 struct CanvasBitmap {
@@ -28,6 +29,8 @@ class Executor {
   void endFrame(uint64_t frame);
   /** A sync query (../runtime/native.ts Q): returns an NSNumber, NSString or NSArray. */
   id query(int kind, const double *args, void *out, size_t outLength);
+  /** Non-blocking check for KHR_parallel_shader_compile; safe from the JS thread. */
+  bool isReady(int jsId, int gen) const;
 
   bool canvasBitmap(int canvas, CanvasBitmap *out);
 
@@ -42,8 +45,9 @@ class Executor {
   GLuint name(int jsId) const { return jsId > 0 && (size_t)jsId < names_.size() ? names_[jsId] : 0; }
   GLuint framebuffer(int jsId) const { return jsId ? name(jsId) : defaultFBO_; }
   void setName(int jsId, GLuint glName);
+  void markReady(int jsId, int gen);
   id getParameter(GLenum pname);
-  NSString *programInfo(GLuint program);
+  NSString *programInfo(int progId);
   NSString *glInfo();
 
   DisplayTarget *display_;
@@ -76,8 +80,18 @@ class Executor {
   int boundTexture(GLenum target) const;
   void attach(GLenum target, GLenum attachment, int object);
   void initAttachments(int fb);
-  void updatePending() { drawPending_ = drawFB_ && fbPending_.count(drawFB_); readPending_ = readFB_ && fbPending_.count(readFB_); }
+  void updatePending() {
+    if (fbPending_.empty()) { drawPending_ = readPending_ = false; return; }
+    drawPending_ = drawFB_ && fbPending_.count(drawFB_);
+    readPending_ = readFB_ && fbPending_.count(readFB_);
+  }
   std::vector<uint8_t> fresh_;
+  std::vector<uint8_t> uploadScratch_;
+  std::unordered_map<int, std::vector<int>> attachedShaders_;
+  static constexpr int kReadyFast = 4096;
+  std::array<std::atomic<int>, kReadyFast> readyFast_{};
+  mutable os_unfair_lock readyLock_ = OS_UNFAIR_LOCK_INIT;
+  std::unordered_map<int, int> readyOverflow_;
   std::unordered_map<int, std::vector<std::pair<GLenum, int>>> fbAttachments_;
   std::unordered_map<int, bool> fbPending_;
   bool drawPending_ = false, readPending_ = false;

@@ -222,8 +222,10 @@ void main() {
   float fr = pow(1.0 - max(dot(n, v), 0.0), 3.0);
   col += uRimColor * fr * uRim;
   col += uEmissive * vCol;
-  float c = caustics(vWorld, uUnderSun, uSurfaceY, uTime);
-  col += base * sunC * c * uCaustics * smoothstep(-0.3, 0.9, n.y) * (0.55 + 0.45 * diff);
+  if (uCaustics > 0.0 && n.y > -0.3) {
+    float c = caustics(vWorld, uUnderSun, uSurfaceY, uTime);
+    col += base * sunC * c * uCaustics * smoothstep(-0.3, 0.9, n.y) * (0.55 + 0.45 * diff);
+  }
   col = underwaterFog(col, vWorld);
   gl_FragColor = vec4(col, 1.0);
 }

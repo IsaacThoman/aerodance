@@ -147,6 +147,8 @@ export default function Particles() {
     bubbleMat: new THREE.ShaderMaterial({ uniforms: { uTime: club.uTime }, vertexShader: bubbleVertex, fragmentShader: bubbleFragment, ...additive }),
   }));
 
+  const confettiRef = useRef<THREE.Points>(null);
+
   // No confetti during the preview and the song; a fresh burst celebrates the song's end.
   const song = useRef({ dancing: false, endBeat: -Infinity });
   useFrame(() => {
@@ -157,13 +159,15 @@ export default function Particles() {
     // Seconds since the latest burst started.
     const sinceBar = beats - Math.floor(beats / (BURST_BARS * 4)) * BURST_BARS * 4;
     const sinceEnd = beats >= s.endBeat ? beats - s.endBeat : Infinity;
-    res.confettiMat.uniforms.uBurst.value = (Math.min(sinceBar, sinceEnd) * 60) / beat.bpm;
+    const burst = (Math.min(sinceBar, sinceEnd) * 60) / beat.bpm;
+    res.confettiMat.uniforms.uBurst.value = burst;
+    if (confettiRef.current) confettiRef.current.visible = club.uCalm.value < 0.999 && burst <= 15.0;
   });
 
   return (
     <group>
       <points geometry={res.sparkles} material={res.sparkleMat} frustumCulled={false} renderOrder={8} />
-      <points geometry={res.confetti} material={res.confettiMat} frustumCulled={false} />
+      <points ref={confettiRef} geometry={res.confetti} material={res.confettiMat} frustumCulled={false} />
       <points geometry={res.bubbles} material={res.bubbleMat} frustumCulled={false} renderOrder={8} />
     </group>
   );

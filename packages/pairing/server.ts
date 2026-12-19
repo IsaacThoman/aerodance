@@ -94,6 +94,15 @@ const SWEEP_MS = 5_000;
 const APP_ORIGIN = /^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d{1,5})?$/;
 // What those pages send: JSON posts (a preflight), plain GETs and event streams (none).
 const PREFLIGHT = { 'access-control-allow-methods': 'GET, POST', 'access-control-allow-headers': 'content-type', 'access-control-max-age': '600' };
+const LIVE_BYTE = LIVE_PREFIX.charCodeAt(0);
+const CONTROL_BYTE = CONTROL_PREFIX.charCodeAt(0);
+const SEND_BIN = { binary: true } as const;
+const SEND_TEXT = { binary: false } as const;
+const KNOWN_ROUTES = new Set([
+  'POST rooms', 'GET rooms/:code', 'POST rooms/:code/join', 'GET rooms/:code/events',
+  'POST rooms/:code/messages', 'POST rooms/:code/release', 'POST rooms/:code/close', 'GET health',
+]);
+const KNOWN_PATHS = new Set([...KNOWN_ROUTES].map((r) => r.slice(r.indexOf(' ') + 1)));
 
 interface Side {
   token: string | null; stream: ServerResponse | null; seen: number;
@@ -165,8 +174,9 @@ async function readBody(req: IncomingMessage): Promise<Record<string, unknown>> 
   }
   if (!size) return {};
   // sendBeacon posts text/plain, so the body is parsed whatever its type.
+  const raw = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
   let body: unknown;
-  try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw new HttpError(400, 'Expected JSON'); }
+  try { body = JSON.parse(raw.toString('utf8')); } catch { throw new HttpError(400, 'Expected JSON'); }
   if (typeof body !== 'object' || body === null || Array.isArray(body)) throw new HttpError(400, 'Expected a JSON object');
   return body as Record<string, unknown>;
 }
@@ -212,8 +222,7 @@ export function createPairingServer({ iceServers = DEFAULT_ICE_SERVERS, maxRooms
     if (stream.writableLength > QUEUE_BYTES) endStream(s);
     else stream.write(text);
   };
-  const deliver = (to: Side, value: unknown) => {
-    const text = event(value);
+  const deliverText = (to: Side, text: string) => {
     if (to.stream) write(to, text);
     else if (to.token) {
       to.queue.push(text);
@@ -221,6 +230,7 @@ export function createPairingServer({ iceServers = DEFAULT_ICE_SERVERS, maxRooms
       while (to.queue.length > QUEUE || to.queued > QUEUE_BYTES) to.queued -= to.queue.shift()?.length ?? 0;
     }
   };
+  const deliver = (to: Side, value: unknown) => deliverText(to, event(value));
   // Its place is held from now (PHONE_GRACE_MS, HOST_GRACE_MS), as when a stream closes by itself.
   const endStream = (s: Side) => {
     const stream = s.stream;
@@ -303,13 +313,14 @@ export function createPairingServer({ iceServers = DEFAULT_ICE_SERVERS, maxRooms
     const { message: signal } = body;
     const type = typeof signal === 'object' && signal !== null ? (signal as { type?: unknown }).type : undefined;
     if (typeof type !== 'string' || !SENDS[role].includes(type)) throw new HttpError(400, 'Expected a signal');
-    if (JSON.stringify(signal).length > MAX_SIGNAL_BYTES) throw new HttpError(413, 'Message too large');
+    const serialized = JSON.stringify(signal);
+    if (serialized.length > MAX_SIGNAL_BYTES) throw new HttpError(413, 'Message too large');
     // Only the phone's posts keep its place; the game is there while its events stream is open.
     if (role === 'phone') {
       room.phone.seen = now();
       if (type === 'hello') { room.phone.released = false; room.phone.helloAt = now(); }
     }
-    deliver(role === 'host' ? room.phone : room.host, signal);
+    deliverText(role === 'host' ? room.phone : room.host, `data: ${serialized}\n\n`);
     json(res, 204);
   }
 
@@ -385,7 +396,9 @@ export function createPairingServer({ iceServers = DEFAULT_ICE_SERVERS, maxRooms
       if (mine[role] !== ws) return;
       mine[role] = null;
       mine.open = false;
-      clearTimeout(mine.resume[role]);
+      clearTimeout(mine.resume.host);
+      clearTimeout(mine.resume.phone);
+      mine.resume.host = mine.resume.phone = undefined;
       // Either side going ends the link, as a closed data channel ends a WebRTC one.
       const other = mine[role === 'host' ? 'phone' : 'host'];
       if (other) { mine[role === 'host' ? 'phone' : 'host'] = null; closeSocket(other, RELAY_CLOSE.peerGone); }
@@ -402,18 +415,21 @@ export function createPairingServer({ iceServers = DEFAULT_ICE_SERVERS, maxRooms
   // Each side's budget, refilled at its rate since last time, up to twice that.
   function refill(room: Room, relay: Relay) {
     const t = now();
-    for (const r of ['host', 'phone'] as const) relay.budget[r] = Math.min(2 * rateOf(room, r), relay.budget[r] + (t - relay.refilled) / 1000 * rateOf(room, r));
+    const dt = (t - relay.refilled) / 1000;
+    const hostRate = rateOf(room, 'host'), phoneRate = rateOf(room, 'phone');
+    relay.budget.host = Math.min(2 * hostRate, relay.budget.host + dt * hostRate);
+    relay.budget.phone = Math.min(2 * phoneRate, relay.budget.phone + dt * phoneRate);
     relay.refilled = t;
   }
 
   function forward(room: Room, relay: Relay, from: PairingRole, ws: WebSocket, data: RawData, isBinary: boolean) {
     if (relay[from] !== ws) return;
     const buffer = Buffer.isBuffer(data) ? data : Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data);
-    const kind = isBinary ? '' : String.fromCharCode(buffer[0] ?? 0);
+    const first = isBinary ? 0 : (buffer[0] ?? 0);
     const transfer = room.kind === 'transfer';
     // Pictures come only from the phone (pieces of songs either way, in a transfer room), and text
     // only as live or control frames.
-    if (isBinary ? from !== 'phone' && !transfer : kind !== LIVE_PREFIX && kind !== CONTROL_PREFIX) { closeSocket(ws, RELAY_CLOSE.refused); return; }
+    if (isBinary ? from !== 'phone' && !transfer : first !== LIVE_BYTE && first !== CONTROL_BYTE) { closeSocket(ws, RELAY_CLOSE.refused); return; }
     const to = relay[from === 'host' ? 'phone' : 'host'];
     if (!relay.open || !to || to.readyState !== WebSocket.OPEN) return;
     refill(room, relay);
@@ -422,24 +438,26 @@ export function createPairingServer({ iceServers = DEFAULT_ICE_SERVERS, maxRooms
       if (room.relayed > transferMaxBytes) { closeSocket(ws, RELAY_CLOSE.refused); return; }
       relay.budget[from] -= buffer.length;
       if (to.bufferedAmount > MAX_BACKLOG) { to.terminate(); return; }
-      to.send(buffer, { binary: isBinary });
-      // Faster than its rate: stop reading this side until it's back in budget (frames already
-      // read may still arrive meanwhile, deepening the wait). One that keeps going regardless loses its link.
+      to.send(buffer, isBinary ? SEND_BIN : SEND_TEXT);
+      // Faster than its rate or the peer is falling behind: stop reading this side until both
+      // clear (frames already read may still arrive meanwhile, deepening the wait). One that keeps
+      // going regardless loses its link.
       if (relay.budget[from] < -8 * rateOf(room, from)) { closeSocket(ws, RELAY_CLOSE.refused); return; }
-      if (relay.budget[from] < 0 && !relay.resume[from]) {
+      if ((relay.budget[from] < 0 || to.bufferedAmount > LIVE_BACKLOG) && !relay.resume[from]) {
         ws.pause();
+        const delay = () => Math.max(10, relay.budget[from] < 0 ? Math.ceil(-relay.budget[from] / rateOf(room, from) * 1000) : 10);
         const wait = () => {
           relay.resume[from] = undefined;
           if (relay[from] !== ws) return;
           refill(room, relay);
-          if (relay.budget[from] < 0) relay.resume[from] = setTimeout(wait, Math.ceil(-relay.budget[from] / rateOf(room, from) * 1000));
+          if (relay.budget[from] < 0 || to.bufferedAmount > LIVE_BACKLOG) relay.resume[from] = setTimeout(wait, delay());
           else ws.resume();
         };
-        relay.resume[from] = setTimeout(wait, Math.ceil(-relay.budget[from] / rateOf(room, from) * 1000));
+        relay.resume[from] = setTimeout(wait, delay());
       }
       return;
     }
-    const live = isBinary || kind === LIVE_PREFIX;
+    const live = isBinary || first === LIVE_BYTE;
     if (live && (to.bufferedAmount > LIVE_BACKLOG || relay.budget[from] < buffer.length)) return;
     relay.budget[from] -= buffer.length;
     // Control frames aren't dropped (they're settings and status, a few small ones a second), but
@@ -447,7 +465,7 @@ export function createPairingServer({ iceServers = DEFAULT_ICE_SERVERS, maxRooms
     if (relay.budget[from] < -2 * rateOf(room, from)) { ws.close(RELAY_CLOSE.refused); return; }
     // A side that stopped reading (or sends control frames without end): the link goes.
     if (to.bufferedAmount > MAX_BACKLOG) { to.terminate(); return; }
-    to.send(buffer, { binary: isBinary });
+    to.send(buffer, isBinary ? SEND_BIN : SEND_TEXT);
   }
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
@@ -457,11 +475,12 @@ export function createPairingServer({ iceServers = DEFAULT_ICE_SERVERS, maxRooms
     // path meets the proxy's limits for it.
     const raw = (req.url || '/').split('?')[0];
     if (raw !== url.pathname || raw !== `/${parts.join('/')}`) return false;
-    const route = `${req.method} ${parts[0] === 'rooms' ? ['rooms', parts[1] && ':code', parts[2]].filter(Boolean).join('/') : parts.join('/')}`;
-    const known = ['POST rooms', 'GET rooms/:code', 'POST rooms/:code/join', 'GET rooms/:code/events', 'POST rooms/:code/messages',
-      'POST rooms/:code/release', 'POST rooms/:code/close', 'GET health'];
+    const path = parts[0] === 'rooms'
+      ? (parts.length === 1 ? 'rooms' : parts.length === 2 ? 'rooms/:code' : `rooms/:code/${parts[2]}`)
+      : parts.join('/');
+    const route = `${req.method} ${path}`;
     // A preflight asks about a path served for another method.
-    const served = req.method === 'OPTIONS' ? known.some((k) => k.endsWith(` ${route.slice(route.indexOf(' ') + 1)}`)) : known.includes(route);
+    const served = req.method === 'OPTIONS' ? KNOWN_PATHS.has(path) : KNOWN_ROUTES.has(route);
     if (!served || parts.length > 3) return false;
     const origin = req.headers.origin;
     const allowed = !!origin && APP_ORIGIN.test(origin);

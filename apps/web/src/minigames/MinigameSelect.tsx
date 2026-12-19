@@ -7,7 +7,7 @@ import {
 import type { Circle, Rect } from '../ui/draw.ts';
 import useCanvasUI from '../ui/useCanvasUI.ts';
 import type { Widget } from '../ui/useCanvasUI.ts';
-import useGlassBlur, { buttonPane, panelPane } from '../ui/useGlassBlur.ts';
+import useGlassBlur, { EMPTY_GLASS_FRAME, buttonPane, panelPane } from '../ui/useGlassBlur.ts';
 import { displayDesign } from '../display.ts';
 import type { PlayerCount } from '../../../../packages/pose/choreography.ts';
 import { minigameBest } from './bestScores.ts';
@@ -61,7 +61,18 @@ export interface MinigameSelectProps {
 type SelectWidget = Widget & { game?: MinigameDefinition; option?: string; step?: -1 | 1; chip?: { row: number; player: number; count: number } };
 
 const COUNT_NAMES = ['One player', 'Two players', 'Three players', 'Four players'];
+const MINIGAME_LIST = MINIGAMES.map((g) => g.id).join('|');
+const SELECT_DATA_KEYS = [
+  'minigameScreen', 'minigameSelectReady', 'minigameList', 'minigamePage',
+  'minigameChosen', 'minigameDial', 'minigameOptions', 'minigameOptionRows',
+] as const;
 const fmt = (game: MinigameDefinition, score: number) => formatScore(game, score, { unit: true });
+
+function syncDataset(dataset: DOMStringMap, cache: Record<string, string>, key: string, value: string) {
+  if (cache[key] === value) return;
+  cache[key] = value;
+  dataset[key] = value;
+}
 
 // A compact game button using the same glass, monochrome icons and title as the main menu.
 function drawTile(g: CanvasRenderingContext2D, rect: Rect, game: MinigameDefinition, hover: number, press: number) {
@@ -181,7 +192,8 @@ interface SelectState {
   /** The preview's layouts, by width and option rows. */
   layouts: Map<string, PreviewLayout>;
   drawn: string;
-  reported: string;
+  reported: Record<string, string>;
+  hasDataset: boolean;
   previewPlayers: PlayerCount | null;
   /** Best scores read from storage, by game and players (read again each time the list opens). */
   bests: Map<string, MinigameBest | null>;
@@ -199,7 +211,7 @@ export default function MinigameSelect({ visible = false, open = null, players =
   const widthRef = useRef(width);
   widthRef.current = width;
   const st = useRef<SelectState>({
-    alpha: 0, screen: 'list', next: 'list', swap: 1, page: 0, chosen: null, dial: new Map(), options: new Map(), layouts: new Map(), drawn: '', reported: '', previewPlayers: null, bests: new Map(),
+    alpha: 0, screen: 'list', next: 'list', swap: 1, page: 0, chosen: null, dial: new Map(), options: new Map(), layouts: new Map(), drawn: '', reported: {}, hasDataset: false, previewPlayers: null, bests: new Map(),
   }).current;
 
   const pages = Math.max(1, Math.ceil(MINIGAMES.length / MG_PER_PAGE));
@@ -373,6 +385,19 @@ export default function MinigameSelect({ visible = false, open = null, players =
     },
     update: (dt, s) => {
       const p = props.current;
+      if (!p.visible && st.alpha === 0) {
+        if (st.previewPlayers !== null) {
+          st.previewPlayers = null;
+          p.onPreviewPlayersChange?.(null);
+        }
+        if (st.hasDataset) {
+          const { dataset } = gl.domElement;
+          for (const k of SELECT_DATA_KEYS) delete dataset[k];
+          st.hasDataset = false;
+          st.reported = {};
+        }
+        return;
+      }
       if (st.next !== st.screen) {
         st.swap = Math.max(0, st.swap - dt * 7);
         if (st.swap === 0) st.screen = st.next;
@@ -383,31 +408,33 @@ export default function MinigameSelect({ visible = false, open = null, players =
       }
       st.alpha = s.ease(st.alpha, p.visible ? 1 : 0, p.visible ? 3 : 6);
       const game = chosen();
-      const previewPlayers = p.visible && st.screen === 'preview' && game ? dialOf(game) : null;
+      const dial = game ? dialOf(game) : null;
+      const previewPlayers = p.visible && st.screen === 'preview' && dial ? dial : null;
       if (previewPlayers !== st.previewPlayers) {
         st.previewPlayers = previewPlayers;
         p.onPreviewPlayersChange?.(previewPlayers);
       }
       const settings = game ? optionsText(optionsOf(game)) : '';
-      const key = [st.screen, st.page, st.chosen, game ? dialOf(game) : '', settings].join('~');
+      const key = `${st.screen}~${st.page}~${st.chosen ?? ''}~${dial ?? ''}~${settings}`;
       if (key !== st.drawn) { st.drawn = key; s.invalidate(); }
-      const report = {
-        minigameScreen: st.screen,
-        minigameSelectReady: String(live() && st.swap > 0.95),
-        minigameList: MINIGAMES.map((g) => g.id).join('|'),
-        minigamePage: `${st.page + 1}/${pages}`,
-        minigameChosen: st.screen === 'preview' ? st.chosen ?? '' : '',
-        minigameDial: game && st.screen === 'preview' ? String(dialOf(game)) : '',
-        minigameOptions: st.screen === 'preview' ? settings : '',
+      const { dataset } = gl.domElement;
+      if (p.visible) {
+        const reported = st.reported;
+        const preview = st.screen === 'preview';
+        syncDataset(dataset, reported, 'minigameScreen', st.screen);
+        syncDataset(dataset, reported, 'minigameSelectReady', String(live() && st.swap > 0.95));
+        syncDataset(dataset, reported, 'minigameList', MINIGAME_LIST);
+        syncDataset(dataset, reported, 'minigamePage', `${st.page + 1}/${pages}`);
+        syncDataset(dataset, reported, 'minigameChosen', preview ? st.chosen ?? '' : '');
+        syncDataset(dataset, reported, 'minigameDial', game && preview ? String(dial) : '');
+        syncDataset(dataset, reported, 'minigameOptions', preview ? settings : '');
         // (Rows, as the layout counts them: a per-player setting is a row of several values.)
-        minigameOptionRows: st.screen === 'preview' && game ? String(game.options?.length ?? 0) : '',
-      };
-      const json = JSON.stringify(report);
-      if (json !== st.reported) {
-        st.reported = json;
-        const { dataset } = gl.domElement;
-        if (p.visible) Object.assign(dataset, report);
-        else for (const k of Object.keys(report)) delete dataset[k];
+        syncDataset(dataset, reported, 'minigameOptionRows', preview && game ? String(game.options?.length ?? 0) : '');
+        st.hasDataset = true;
+      } else if (st.hasDataset) {
+        for (const k of SELECT_DATA_KEYS) delete dataset[k];
+        st.hasDataset = false;
+        st.reported = {};
       }
     },
     opacity: () => st.alpha,
@@ -472,11 +499,13 @@ export default function MinigameSelect({ visible = false, open = null, players =
 
   // Frosted glass in the tiles, and the preview's options and Play.
   useGlassBlur(() => {
+    const alpha = st.alpha * st.swap;
+    if (alpha < 0.005) return EMPTY_GLASS_FRAME;
     const l = st.screen === 'list' ? layoutRef.current : previewLayout(chosen());
     const panes = st.screen === 'list'
       ? onPage().map((game, i) => buttonPane(ui, `game-${game.id}`, l.mgTile(i)))
       : [...(l.MG_OPTIONS ? [panelPane(l.MG_OPTIONS)] : []), buttonPane(ui, 'play', l.MG_PLAY)];
-    return { panes, alpha: st.alpha * st.swap, offsetX: (1 - st.swap) * -24 };
+    return { panes, alpha, offsetX: (1 - st.swap) * -24 };
   });
 
   // Opening the list lands on it (or on the game just played, with its players), focusing that game's tile or Play.

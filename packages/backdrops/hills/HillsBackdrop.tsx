@@ -42,7 +42,7 @@ export default function HillsBackdrop() {
   }, []);
   const noise = useDisposable(makeNoiseTexture);
   fx.uNoise.value = noise;
-  const clouds = useDisposable(() => makeCloudAtlas(7));
+  const clouds = useMemo(() => makeCloudAtlas(7), []);
   return (
     <>
       <Driver />

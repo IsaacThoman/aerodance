@@ -54,11 +54,27 @@ export function drawQr(g: CanvasRenderingContext2D, link: string, box: Rect, { m
   g.fillStyle = DARK;
   const edgeX = (i: number) => bx + Math.round(i * W / n);
   const edgeY = (i: number) => by + Math.round(i * H / n);
-  data.forEach((row, y) => row.forEach((dark, x) => {
-    if (!dark) return;
-    const left = edgeX(x + QUIET), top = edgeY(y + QUIET);
-    g.fillRect(left, top, edgeX(x + QUIET + 1) - left, edgeY(y + QUIET + 1) - top);
-  }));
+  if (typeof g.beginPath === 'function' && typeof g.rect === 'function' && typeof g.fill === 'function') {
+    g.beginPath();
+    for (let y = 0; y < data.length; y++) {
+      const row = data[y], top = edgeY(y + QUIET), h = edgeY(y + QUIET + 1) - top;
+      for (let x = 0; x < row.length; x++) {
+        if (!row[x]) continue;
+        const left = edgeX(x + QUIET);
+        g.rect(left, top, edgeX(x + QUIET + 1) - left, h);
+      }
+    }
+    g.fill();
+  } else {
+    for (let y = 0; y < data.length; y++) {
+      const row = data[y], top = edgeY(y + QUIET), h = edgeY(y + QUIET + 1) - top;
+      for (let x = 0; x < row.length; x++) {
+        if (!row[x]) continue;
+        const left = edgeX(x + QUIET);
+        g.fillRect(left, top, edgeX(x + QUIET + 1) - left, h);
+      }
+    }
+  }
   g.restore();
   return { x: (bx - t.e) / sx, y: (by - t.f) / sy, w: W / sx, h: H / sy };
 }
@@ -76,13 +92,23 @@ function fit(g: CanvasRenderingContext2D, str: string, w: number, max: number, w
 
 // The widest six-digit code in this font (its digits needn't be one width), so the card is laid
 // out the same whichever code it shows, or none yet.
+const widestCodes = new Map<string, string>();
 function widestCode(g: CanvasRenderingContext2D) {
+  const font = `800 72px ${FONT}`;
+  const key = `${font}|${globalThis.document?.fonts?.status ?? ''}`;
+  const cached = widestCodes.get(key);
+  if (cached) return cached;
   g.save();
-  g.font = `800 72px ${FONT}`;
-  const digits = [...'0123456789'].map(d => [d, g.measureText(d).width] as const);
+  g.font = font;
+  let widest = '0', maxW = -1;
+  for (let i = 0; i < 10; i++) {
+    const d = String(i), w = g.measureText(d).width;
+    if (w > maxW) { maxW = w; widest = d; }
+  }
   g.restore();
-  const [digit] = digits.reduce((a, b) => (b[1] > a[1] ? b : a));
-  return spacedCode(digit.repeat(6));
+  const code = spacedCode(widest.repeat(6));
+  widestCodes.set(key, code);
+  return code;
 }
 
 /**

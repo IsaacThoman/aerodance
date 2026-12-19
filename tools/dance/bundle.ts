@@ -10,7 +10,7 @@ import { bundleSongId, catalogEntry, sha256, songChoreographyFromTimeline, valid
 import type { CatalogSong, ChecksumManifest, Song } from '../../packages/pose/song.ts';
 import type { PlayerCount } from '../../packages/pose/choreography.ts';
 import { makeZip } from '../../packages/pose/zip.ts';
-import { DANCE_COMPILER_VERSION, choreographyOf, compileDance } from './compile.ts';
+import { DANCE_COMPILER_VERSION, compileDance } from './compile.ts';
 import type { CompiledDance } from './compile.ts';
 import type { Dance } from './format.ts';
 import type { DanceProject } from './project.ts';
@@ -41,9 +41,10 @@ export async function songBundle(project: DanceProject, dance: Dance): Promise<S
   // unscored intervals), not the names, markers or provenance: renaming a dancer or adding a
   // phrase keeps it, changing the dance gives a new one.
   const motion = { ...compiled.timeline, songId: '', tracks: compiled.timeline.tracks.map((t, i) => ({ ...t, label: `Dancer ${i + 1}` })) };
+  const motionChoreo = songChoreographyFromTimeline(motion);
   const performance = performanceOf(dance);
   const performanceBytes = performance ? new TextEncoder().encode(JSON.stringify(performance)) : undefined;
-  const songId = await bundleSongId(audioRef.sha256, songChoreographyFromTimeline(motion), performanceBytes);
+  const songId = await bundleSongId(audioRef.sha256, motionChoreo, performanceBytes);
   const extension = audioRef.path.split('.').pop()!.toLowerCase(), audioPath = `audio.${extension}`;
   const revision = Math.max(1, dance.revision);
   const now = new Date().toISOString();
@@ -62,15 +63,22 @@ export async function songBundle(project: DanceProject, dance: Dance): Promise<S
     createdAt: dance.createdAt, publishedAt: now,
     build: { compilerVersion: `dance-${DANCE_COMPILER_VERSION}`, projectRevision: dance.revision },
   };
+  const choreography = {
+    ...motionChoreo,
+    song: { ...motionChoreo.song, songId },
+    tracks: motionChoreo.tracks.map((t, i) => ({ ...t, label: compiled.timeline.tracks[i].label })),
+    markers: compiled.markers,
+    provenance: compiled.provenance,
+  };
   const json = (v: unknown) => new TextEncoder().encode(JSON.stringify(v, null, 2) + '\n');
   const files = new Map<string, Uint8Array<ArrayBuffer>>([
     ['song.json', json(song)],
-    ['choreography.adpose', encodePoseFile(choreographyOf(compiled, songId))],
+    ['choreography.adpose', encodePoseFile(choreography)],
     [audioPath, audio],
   ]);
   if (performanceBytes) files.set('performance.json', performanceBytes);
   const checksums: ChecksumManifest = { schema: 'aerodance.checksums', schemaVersion: 1,
-    files: await Promise.all([...files].map(async ([p, bytes]) => ({ path: p, bytes: bytes.length, sha256: await sha256(bytes) }))) };
+    files: await Promise.all([...files].map(async ([p, bytes]) => ({ path: p, bytes: bytes.length, sha256: p === audioPath ? audioRef.sha256 : await sha256(bytes) }))) };
   files.set('checksums.json', json(checksums));
   // The checks the game runs before listing and playing a song.
   validateSongChoreography(song, files.get('choreography.adpose')!);
@@ -78,7 +86,6 @@ export async function songBundle(project: DanceProject, dance: Dance): Promise<S
     size: async p => { const f = files.get(p); if (!f) throw Error(`Missing ${p}`); return f.length; },
     read: async p => { const f = files.get(p); if (!f) throw Error(`Missing ${p}`); return f; },
   });
-  for (const e of checksums.files) if (await sha256(files.get(e.path)!) !== e.sha256) throw Error(`Checksum mismatch for ${e.path}`);
   return { songId, song, files, compiled, entry };
 }
 /** The bundle as a ZIP of one <songId>/ folder, as the game's Import song expects. */

@@ -23,12 +23,18 @@ export interface FieldGroup {
 }
 
 interface Cell { x: number; y: number; z: number; r: number; box: THREE.Box3; level: number }
+interface MeshPlan {
+  mesh: THREE.InstancedMesh;
+  last: number[];
+  next: number[];
+  initialized: boolean;
+}
 interface PackedGroup {
   matrices: Float32Array;
   colors: Float32Array | null;
   /** [cell, first, end) triples into matrices/colors, sorted by cell. */
   runs: Int32Array;
-  levels: readonly (readonly THREE.InstancedMesh[])[];
+  levels: readonly (readonly MeshPlan[])[];
 }
 
 // Hysteresis (m) before a cell goes coarser again, so it doesn't flicker at a boundary.
@@ -50,11 +56,11 @@ export class TreeField {
   private readonly cells: Cell[] = [];
   private readonly cellIndex = new Map<string, number>();
   private readonly groups: PackedGroup[] = [];
-  private readonly meshes = new Set<THREE.InstancedMesh>();
+  private readonly meshPlans = new Map<THREE.InstancedMesh, MeshPlan>();
   private readonly frustum = new THREE.Frustum();
   private readonly viewProjection = new THREE.Matrix4();
   private readonly sphere = new THREE.Sphere();
-  private readonly plans = new Map<THREE.InstancedMesh, number[]>();
+  private readonly tmp = new THREE.Vector3();
   /** How many times cells changed, and how many mesh buffers that rewrote (diagnostics). */
   repacks = 0;
   uploads = 0;
@@ -67,6 +73,12 @@ export class TreeField {
     this.cellSize = cellSize; this.lod = lod; this.waterY = waterY;
   }
 
+  private planOf(mesh: THREE.InstancedMesh): MeshPlan {
+    let plan = this.meshPlans.get(mesh);
+    if (!plan) this.meshPlans.set(mesh, plan = { mesh, last: [], next: [], initialized: false });
+    return plan;
+  }
+
   private cellOf(t: FieldTree) {
     const key = `${Math.floor(t.x / this.cellSize)},${Math.floor(t.z / this.cellSize)}`;
     let i = this.cellIndex.get(key);
@@ -76,8 +88,8 @@ export class TreeField {
       this.cells.push({ x: 0, y: 0, z: 0, r: 0, box: new THREE.Box3(), level: -2 });
     }
     const c = this.cells[i];
-    c.box.expandByPoint(new THREE.Vector3(t.x - t.radius, t.y - t.radius, t.z - t.radius));
-    c.box.expandByPoint(new THREE.Vector3(t.x + t.radius, t.y + t.radius, t.z + t.radius));
+    c.box.expandByPoint(this.tmp.set(t.x - t.radius, t.y - t.radius, t.z - t.radius));
+    c.box.expandByPoint(this.tmp.set(t.x + t.radius, t.y + t.radius, t.z + t.radius));
     return i;
   }
 
@@ -93,33 +105,36 @@ export class TreeField {
       if (!i || cell[order[i - 1]] !== cell[src]) runs.push(cell[src], i, i + 1);
       else runs[runs.length - 1] = i + 1;
     });
-    for (const meshes of group.levels) for (const m of meshes) { m.count = 0; m.frustumCulled = false; this.meshes.add(m); }
-    this.groups.push({ matrices, colors, runs: Int32Array.from(runs), levels: group.levels });
+    const levels = group.levels.map((meshes) => meshes.map((m) => {
+      m.count = 0; m.frustumCulled = false;
+      return this.planOf(m);
+    }));
+    this.groups.push({ matrices, colors, runs: Int32Array.from(runs), levels });
     for (const c of this.cells) {
       c.box.getCenter(this.sphere.center);
-      Object.assign(c, { x: this.sphere.center.x, y: this.sphere.center.y, z: this.sphere.center.z, r: c.box.getSize(new THREE.Vector3()).length() / 2 });
+      Object.assign(c, { x: this.sphere.center.x, y: this.sphere.center.y, z: this.sphere.center.z, r: c.box.getSize(this.tmp).length() / 2 });
     }
   }
 
-  private visible(c: Cell, slack: number) {
+  private visible(frustum: THREE.Frustum, c: Cell, slack: number) {
     const s = this.sphere;
     s.radius = c.r + slack;
     s.center.set(c.x, c.y, c.z);
-    if (this.frustum.intersectsSphere(s)) return true;
+    if (frustum.intersectsSphere(s)) return true;
     s.center.y = 2 * this.waterY - c.y;
-    return this.frustum.intersectsSphere(s);
+    return frustum.intersectsSphere(s);
   }
 
   /** Re-decides every cell for this camera, and repacks the instance buffers if any changed. */
-  update(camera: THREE.Camera) {
-    this.frustum.setFromProjectionMatrix(this.viewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
+  update(camera: THREE.Camera, frustum?: THREE.Frustum) {
+    const viewFrustum = frustum ?? this.frustum.setFromProjectionMatrix(this.viewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
     const e = camera.position, { near, far } = this.lod;
     let changed = false;
     for (const c of this.cells) {
       const dx = c.x - e.x, dy = c.y - e.y, dz = c.z - e.z, centre = Math.sqrt(dx * dx + dy * dy + dz * dz);
       const d = Math.max(0, centre - c.r);
       let level = -1;
-      if (this.visible(c, centre * VIEW_SLACK)) {
+      if (this.visible(viewFrustum, c, centre * VIEW_SLACK)) {
         level = d < near ? 0 : d < far ? 1 : 2;
         // Going coarser waits until the cell is LOD_SLACK past the boundary.
         if (c.level >= 0 && level > c.level && d < (level === 1 ? near : far) + LOD_SLACK) level = c.level;
@@ -133,18 +148,28 @@ export class TreeField {
     this.repacks++;
     // Which runs each mesh draws now, in order; a mesh whose list is unchanged keeps its buffers
     // (each upload goes to the GPU, which can cost more than the copying).
-    const plans = new Map<THREE.InstancedMesh, number[]>();
-    for (const m of this.meshes) plans.set(m, []);
-    this.groups.forEach((g, gi) => {
+    for (const state of this.meshPlans.values()) state.next.length = 0;
+    for (let gi = 0; gi < this.groups.length; gi++) {
+      const g = this.groups[gi];
       for (let k = 0; k < g.runs.length; k += 3) {
         const level = this.cells[g.runs[k]].level;
-        if (level >= 0) for (const m of g.levels[level]) plans.get(m)?.push(gi, k);
+        if (level >= 0) {
+          const states = g.levels[level];
+          for (let si = 0; si < states.length; si++) states[si].next.push(gi, k);
+        }
       }
-    });
-    for (const [m, plan] of plans) {
-      const last = this.plans.get(m);
-      if (last && last.length === plan.length && last.every((v, i) => v === plan[i])) continue;
-      this.plans.set(m, plan);
+    }
+    for (const state of this.meshPlans.values()) {
+      const plan = state.next, last = state.last;
+      if (state.initialized && last.length === plan.length) {
+        let same = true;
+        for (let i = 0; i < plan.length; i++) if (last[i] !== plan[i]) { same = false; break; }
+        if (same) continue;
+      }
+      state.initialized = true;
+      state.last = plan;
+      state.next = last;
+      const m = state.mesh;
       let count = 0;
       for (let i = 0; i < plan.length; i += 2) {
         const g = this.groups[plan[i]], k = plan[i + 1], first = g.runs[k + 1], end = g.runs[k + 2];
@@ -154,9 +179,19 @@ export class TreeField {
       }
       m.count = count;
       m.visible = count > 0;
-      m.instanceMatrix.clearUpdateRanges(); m.instanceMatrix.addUpdateRange(0, count * 16); m.instanceMatrix.needsUpdate = true;
-      if (m.instanceColor) { m.instanceColor.clearUpdateRanges(); m.instanceColor.addUpdateRange(0, count * 3); m.instanceColor.needsUpdate = true; }
-      this.uploads++;
+      m.instanceMatrix.clearUpdateRanges();
+      if (count > 0) {
+        m.instanceMatrix.addUpdateRange(0, count * 16);
+        m.instanceMatrix.needsUpdate = true;
+      }
+      if (m.instanceColor) {
+        m.instanceColor.clearUpdateRanges();
+        if (count > 0) {
+          m.instanceColor.addUpdateRange(0, count * 3);
+          m.instanceColor.needsUpdate = true;
+        }
+      }
+      if (count > 0) this.uploads++;
     }
   }
 }

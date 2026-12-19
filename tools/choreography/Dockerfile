@@ -3,7 +3,7 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
 COPY . .
-RUN npm run studio:build
+RUN npm run studio:build && node -e 'import("node:fs").then(async fs=>{const z=await import("node:zlib"),p=await import("node:path");const walk=d=>{for(const e of fs.readdirSync(d,{withFileTypes:true})){const f=p.join(d,e.name);if(e.isDirectory())walk(f);else if(/\.(js|css|html|json|wasm|glb|svg)$/.test(e.name)&&fs.statSync(f).size>=1024)fs.writeFileSync(f+".gz",z.gzipSync(fs.readFileSync(f),{level:9}));}};walk("tools/choreography/dist");})'
 
 FROM build AS test
 RUN npm test && npm run studio:test

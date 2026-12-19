@@ -13,8 +13,30 @@ export interface PoseApplier {
   /** True while distance smoothing is still converging (keep rendering). */
   settling: boolean;
 }
+interface Point3 { x: number; y: number; z: number; }
 const clamp = (x: number,a: number,b: number) => Math.min(b,Math.max(a,x));
-const mid = (p: readonly Landmark[],a: number,b: number) => ({x:(p[a].x+p[b].x)/2,y:(p[a].y+p[b].y)/2,z:(p[a].z+p[b].z)/2});
+const hipMid: Point3 = { x: 0, y: 0, z: 0 }, shoulderMid: Point3 = { x: 0, y: 0, z: 0 }, earMid: Point3 = { x: 0, y: 0, z: 0 };
+function mid(out: Point3, p: readonly Landmark[], a: number, b: number): Point3 {
+  out.x = (p[a].x + p[b].x) / 2;
+  out.y = (p[a].y + p[b].y) / 2;
+  out.z = (p[a].z + p[b].z) / 2;
+  return out;
+}
+const TORSO_JOINTS = [11, 12, 23, 24] as const;
+function torsoTracked(p: readonly Landmark[]): boolean {
+  for (let i = 0; i < TORSO_JOINTS.length; i++) {
+    const c = p[TORSO_JOINTS[i]].confidence;
+    if (c === null || !(c >= .5)) return false;
+  }
+  return true;
+}
+function torsoConfident(p: readonly Landmark[]): boolean {
+  for (let i = 0; i < TORSO_JOINTS.length; i++) {
+    const c = p[TORSO_JOINTS[i]].confidence;
+    if (c !== null && !(c >= .5)) return false;
+  }
+  return true;
+}
 const isBone = (o: Object3D): o is Bone => 'isBone' in o && o.isBone === true;
 // Torso tip: a torso turned toward or away from the camera by θ shows cos θ of its length. Within
 // TIP_FROM it is a step toward or away from the camera, or tracking noise, so the tip starts there
@@ -51,6 +73,8 @@ export function createPoseApplier(model: Object3D, calibration: TrackCalibration
   const adaptiveDistance=calibration.cameraScaleMode==='body-relative';
   const target=new Vector3(),offset=new Vector3();
   const parentInverses=new Map([ArmL,ArmR,FootL,FootR].map(limb=>[limb.parent,new Matrix4()]));
+  const parentEntries=Array.from(parentInverses.entries());
+  const limbs=[[ArmL,FootL,16,28,-1],[ArmR,FootR,15,27,1]] as const;
   let stableDistance: number | null=null;
   function center(bone: Bone,x: number,y: number,z: number,ox: number,oy: number,oz: number) {
     const parent=bone.parent;
@@ -64,17 +88,14 @@ export function createPoseApplier(model: Object3D, calibration: TrackCalibration
     apply.settling=false;
     if(!pose) {model.visible=false;stableDistance=null;return;}
     model.visible=true;
-    const p=pose.landmarks,h=mid(p,23,24),s=mid(p,11,12);
+    const p=pose.landmarks,h=mid(hipMid,p,23,24),s=mid(shoulderMid,p,11,12);
     // A wider lens or stepping back shrinks every image-space limb. Match the
     // measured torso to its neutral image size. Estimated Z is too noisy to
     // use for whole-character scale; it still controls bounded limb depth.
     // Rescale the neutral hip/floor around the image center too: changing only
     // limb scale would still pull the feet upward and shift the root.
     let distanceRatio=1;
-    if(adaptiveDistance && [11,12,23,24].every(i=>{
-      const c=p[i].confidence;
-      return c!==null && c>=.5;
-    })) {
+    if(adaptiveDistance && torsoTracked(p)) {
       const length=Math.hypot((h.x-s.x)*aspect,h.y-s.y);
       if(length>.001) distanceRatio=length/torsoLength;
     }
@@ -92,10 +113,7 @@ export function createPoseApplier(model: Object3D, calibration: TrackCalibration
     // Tracked depth is measured from the hips, so tracked dancers stay on their spot; an authored
     // dance can step its hips toward the camera (or away), e.g. one dancer passing in front of another.
     const rootZ=clamp(-(h.z-baseHip.z*distanceRatio)*depthAspect*scale,-2,2);
-    const confident=[11,12,23,24].every(i=>{
-      const c=p[i].confidence;
-      return c===null || c>=.5;
-    });
+    const confident=torsoConfident(p);
     const lateral=(s.x-h.x)*aspect,up=h.y-s.y,shown=Math.hypot(lateral,up);
     // Lean: the torso's direction on screen.
     const roll=confident ? -Math.atan2(lateral,up) : clamp(-Math.atan2(lateral,up),-LEAN,LEAN);
@@ -108,7 +126,7 @@ export function createPoseApplier(model: Object3D, calibration: TrackCalibration
       // Toward the camera unless the shoulders are clearly the farther: a backbend.
       if((s.z-h.z)*aspect>.3*torsoLength) tip=Math.max(TIP_BACK,-tip);
     }
-    const ears=mid(p,7,8),head=HEAD*torsoLength*distanceRatio;
+    const ears=mid(earMid,p,7,8),head=HEAD*torsoLength*distanceRatio;
     // Facing away from the camera: the shoulders and the face must both say so.
     const shoulderX=(p[11].x-p[12].x)*aspect,shoulderZ=(p[11].z-p[12].z)*aspect;
     const noseBehind=(p[0].z-ears.z)*aspect>FLIP*head;
@@ -143,8 +161,12 @@ export function createPoseApplier(model: Object3D, calibration: TrackCalibration
     // Only the bone hierarchy is needed to place limbs. Its ancestor update also
     // refreshes model.matrixWorld; the renderer updates the mesh siblings later.
     Root.updateWorldMatrix(true,true);
-    for(const [parent,inverse] of parentInverses) if(parent) inverse.copy(parent.matrixWorld).invert();
-    for(const [arm,foot,wrist,ankle,sign] of [[ArmL,FootL,16,28,-1],[ArmR,FootR,15,27,1]] as const) {
+    for(let i=0;i<parentEntries.length;i++) {
+      const entry=parentEntries[i];
+      if(entry[0]) entry[1].copy(entry[0].matrixWorld).invert();
+    }
+    for(let i=0;i<limbs.length;i++) {
+      const [arm,foot,wrist,ankle,sign]=limbs[i];
       center(arm,rootX+(p[wrist].x-h.x)*aspect*scale,rootY+1.1+(h.y-p[wrist].y)*scale,rootZ+clamp(-(p[wrist].z-h.z)*depthAspect*scale*.35,-.7,.9),sign*.26,-.86,0);
       const fx=rootX+(p[ankle].x-h.x)*aspect*scale;
       const fy=Math.max(.3,.3+(currentFloorY-p[ankle].y)*scale);

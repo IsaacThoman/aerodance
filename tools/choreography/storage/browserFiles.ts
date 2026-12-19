@@ -3,6 +3,7 @@ import { missing } from "./workspace.ts";
 
 type Entry = { bytes: Uint8Array } | { blob: string };
 const FILES_LOCK = "aerodance-studio:files";
+const BLOB_PATH = /\/(assets|capture|takes|tracks)\//;
 const range = (prefix: string) => IDBKeyRange.bound(prefix, prefix + "\uffff");
 function result<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -43,12 +44,25 @@ export class BrowserFiles implements WorkspaceFiles {
       const db = await database();
       const directory = await (await navigator.storage.getDirectory()).getDirectoryHandle("aerodance-studio", { create: true });
       await navigator.locks.request(FILES_LOCK, async () => {
-        const tx = db.transaction("files", "readonly"), done = complete(tx);
-        const entries = await result<Entry[]>(tx.objectStore("files").getAll());
+        const opfsNames: string[] = [];
+        for await (const name of directory.keys()) opfsNames.push(name);
+        if (!opfsNames.length) return;
+        const live = new Set<string>();
+        const tx = db.transaction("files", "readonly"), done = complete(tx), store = tx.objectStore("files");
+        const keysReq = store.getAllKeys();
+        keysReq.onsuccess = () => {
+          for (const key of keysReq.result) {
+            if (typeof key !== "string" || !BLOB_PATH.test(key)) continue;
+            const req = store.get(key);
+            req.onsuccess = () => {
+              const entry = req.result as Entry | undefined;
+              if (entry && "blob" in entry) live.add(entry.blob);
+            };
+          }
+        };
         await done;
-        const live = new Set(entries.flatMap(entry => "blob" in entry ? [entry.blob] : []));
         // Clean up files left by an interrupted commit or deletion.
-        for await (const name of directory.keys()) if (!live.has(name)) await directory.removeEntry(name);
+        await Promise.all(opfsNames.filter(name => !live.has(name)).map(name => directory.removeEntry(name)));
       });
       return { db, directory };
     })();
@@ -88,15 +102,24 @@ export class BrowserFiles implements WorkspaceFiles {
     return navigator.locks.request(FILES_LOCK, async () => {
       const prepared = new Map<string, Entry>(), created: string[] = [], obsolete: string[] = [];
       try {
+        const writes: Promise<void>[] = [];
         for (const [path, bytes] of entries) {
-          if (/\/(assets|capture|takes|tracks)\//.test(path)) {
-            const blob = crypto.randomUUID(); created.push(blob);
-            const file = await directory.getFileHandle(blob, { create: true });
-            const writer = await file.createWritable();
-            try { await writer.write(new Uint8Array(bytes)); await writer.close(); }
-            catch (error) { await writer.abort().catch(() => {}); throw error; }
+          if (BLOB_PATH.test(path)) {
+            const blob = crypto.randomUUID();
+            created.push(blob);
             prepared.set(path, { blob });
+            writes.push((async () => {
+              const file = await directory.getFileHandle(blob, { create: true });
+              const writer = await file.createWritable();
+              try { await writer.write(new Uint8Array(bytes)); await writer.close(); }
+              catch (error) { await writer.abort().catch(() => {}); throw error; }
+            })());
           } else prepared.set(path, { bytes });
+        }
+        if (writes.length) {
+          const results = await Promise.allSettled(writes);
+          const failed = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
+          if (failed) throw failed.reason;
         }
         const tx = db.transaction("files", "readwrite", { durability: "strict" }), done = complete(tx), store = tx.objectStore("files");
         // Queue all requests synchronously: IDB transactions must not await OPFS work.
@@ -120,10 +143,10 @@ export class BrowserFiles implements WorkspaceFiles {
         } catch (error) { tx.abort(); await done.catch(() => {}); throw error; }
         await done;
       } catch (error) {
-        for (const name of created) await directory.removeEntry(name).catch(() => {});
+        await Promise.all(created.map(name => directory.removeEntry(name).catch(() => {})));
         throw error;
       }
-      for (const name of new Set(obsolete)) await directory.removeEntry(name).catch(() => {});
+      await Promise.all([...new Set(obsolete)].map(name => directory.removeEntry(name).catch(() => {})));
     });
   }
 }

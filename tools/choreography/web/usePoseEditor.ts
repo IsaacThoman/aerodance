@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import type { PoseSourceView } from "../../../packages/pose/browser/PoseSourceController.ts";
 import { copy, sampleSnapshot } from "../../../packages/pose/choreography.ts";
 import type { Point3, Pose } from "../../../packages/pose/choreography.ts";
@@ -36,27 +36,36 @@ export function usePoseEditor({ studio, workspace, compiled, connection }: PoseE
   // The song's dancers, one track each; the selected one stays among them.
   const dancers = project?.tracks.length ?? 2;
   const playerId = chosenPlayer < dancers ? chosenPlayer : 0;
-  let snapshot: PreviewSnapshot = showingLive
-    ? connection.snapshot || EMPTY
-    : showingTake
-      ? selectedTake
-        ? sampleSnapshot(
-            selectedTake.samples,
-            selectedTake.samples[0].takeTimeMs +
-              takeCursor / selectedTake.timeScale,
-            "takeTimeMs",
-          )
-        : EMPTY
-      : compiled.data
-        ? sampleSnapshot(compiled.data.samples, cursor)
-        : EMPTY;
-  if (draftJoint && !readOnly) {
-    snapshot = copy(snapshot);
-    const p = snapshot.poses.find((p) => p.playerId === draftJoint.playerId);
-    if (p)
-      for (const target of draftJoint.targets)
-        Object.assign(p.landmarks[target.joint], target.value);
-  }
+  const activeLiveSnapshot = showingLive ? connection.snapshot : null;
+  const activeTake = showingTake ? selectedTake : undefined;
+  const activeTakeCursor = showingTake ? takeCursor : 0;
+  const activeCompiledSamples = !showingLive && !showingTake ? compiled.data?.samples : undefined;
+  const activeCursor = !showingLive && !showingTake ? cursor : 0;
+  const activeDraft = readOnly ? null : draftJoint;
+  const snapshot = useMemo<PreviewSnapshot>(() => {
+    let next: PreviewSnapshot = showingLive
+      ? activeLiveSnapshot || EMPTY
+      : showingTake
+        ? activeTake
+          ? sampleSnapshot(
+              activeTake.samples,
+              activeTake.samples[0].takeTimeMs +
+                activeTakeCursor / activeTake.timeScale,
+              "takeTimeMs",
+            )
+          : EMPTY
+        : activeCompiledSamples
+          ? sampleSnapshot(activeCompiledSamples, activeCursor)
+          : EMPTY;
+    if (activeDraft) {
+      next = copy(next);
+      const p = next.poses.find((p) => p.playerId === activeDraft.playerId);
+      if (p)
+        for (const target of activeDraft.targets)
+          Object.assign(p.landmarks[target.joint], target.value);
+    }
+    return next;
+  }, [showingLive, activeLiveSnapshot, showingTake, activeTake, activeTakeCursor, activeCompiledSamples, activeCursor, activeDraft]);
   const selectedPose = snapshot.poses.find((p) => p.playerId === playerId),
     selectedJoint = selectedPose?.landmarks[joint];
   /** All track selectors clear any unfinished drag. */

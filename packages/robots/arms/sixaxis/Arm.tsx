@@ -108,6 +108,11 @@ class CarriagePlanner {
 const TOOL = { position: new THREE.Vector3(), quaternion: new THREE.Quaternion() };
 paddleInFlange().premultiply(new THREE.Matrix4().makeTranslation(DIM.d6, 0, 0)).decompose(TOOL.position, TOOL.quaternion, new THREE.Vector3());
 
+const _chainT = new THREE.Vector3();
+const _chainNIn = new THREE.Vector3();
+const _chainXAxis = new THREE.Vector3(1, 0, 0);
+const _chainP = new THREE.Vector3();
+
 /** Where each link of the chain goes, its pivot pitch apart along the carrier's path. */
 function placeChain(mesh: THREE.InstancedMesh, moving: number, m: THREE.Matrix4) {
   const { chainFixed: F, chainBend: R, chainY: y0, chainPitch: pitch, chainLinks: n, chainX: x } = TRACK;
@@ -116,27 +121,23 @@ function placeChain(mesh: THREE.InstancedMesh, moving: number, m: THREE.Matrix4)
   const straight = length - Math.PI * R;
   const B = (F + moving + straight) / 2;
   const L1 = B - F;
-  const t = new THREE.Vector3();
-  const nIn = new THREE.Vector3();
-  const xAxis = new THREE.Vector3(1, 0, 0);
-  const p = new THREE.Vector3();
   for (let i = 0; i < n; i++) {
     const s = (i + 0.5) * pitch;
     if (s < L1) {
-      p.set(x, y0, F + s);
-      t.set(0, 0, 1);
-      nIn.set(0, 1, 0);
+      _chainP.set(x, y0, F + s);
+      _chainT.set(0, 0, 1);
+      _chainNIn.set(0, 1, 0);
     } else if (s < L1 + Math.PI * R) {
       const phi = -Math.PI / 2 + (s - L1) / R;
-      p.set(x, y0 + R + R * Math.sin(phi), B + R * Math.cos(phi));
-      t.set(0, Math.cos(phi), -Math.sin(phi));
-      nIn.set(0, -Math.sin(phi), -Math.cos(phi));
+      _chainP.set(x, y0 + R + R * Math.sin(phi), B + R * Math.cos(phi));
+      _chainT.set(0, Math.cos(phi), -Math.sin(phi));
+      _chainNIn.set(0, -Math.sin(phi), -Math.cos(phi));
     } else {
-      p.set(x, y0 + 2 * R, B - (s - L1 - Math.PI * R));
-      t.set(0, 0, -1);
-      nIn.set(0, -1, 0);
+      _chainP.set(x, y0 + 2 * R, B - (s - L1 - Math.PI * R));
+      _chainT.set(0, 0, -1);
+      _chainNIn.set(0, -1, 0);
     }
-    m.makeBasis(xAxis, nIn, t).setPosition(p);
+    m.makeBasis(_chainXAxis, _chainNIn, _chainT).setPosition(_chainP);
     mesh.setMatrixAt(i, m);
   }
   mesh.instanceMatrix.needsUpdate = true;
@@ -157,7 +158,7 @@ export default function Arm({ driver, trackAt }: ArmProps & { trackAt?: (time: n
   }, [geo]);
   const materials = armMaterials();
   const planner = useMemo(() => new CarriagePlanner(driver), [driver]);
-  const state = useMemo(() => ({ pose: makePose(), prev: null as Pose | null, m: new THREE.Matrix4() }), []);
+  const state = useMemo(() => ({ pose: makePose(), prev: null as Pose | null, m: new THREE.Matrix4(), lastTrack: NaN }), []);
 
   const carriage = useRef<THREE.Group>(null);
   const j1 = useRef<THREE.Group>(null);
@@ -205,7 +206,10 @@ export default function Arm({ driver, trackAt }: ArmProps & { trackAt?: (time: n
       bellowsPos.current.position.z = track + c;
       bellowsPos.current.scale.z = Math.max(0.01, TRACK.stop - track - c);
     }
-    if (chain.current) placeChain(chain.current, track, state.m);
+    if (chain.current && !(Math.abs(track - state.lastTrack) < 1e-5)) {
+      placeChain(chain.current, track, state.m);
+      state.lastTrack = track;
+    }
   });
 
   // Anchors for the dress pack, on the links, and its runs between them.

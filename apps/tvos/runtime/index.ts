@@ -116,7 +116,7 @@ replace('requestIdleCallback', (fn: (d: { didTimeout: boolean; timeRemaining(): 
 replace('cancelIdleCallback', web.clearTimer);
 const timeOrigin = Date.now() - N.now();
 replace('performance', {
-  now: () => N.now(), timeOrigin, mark: () => undefined, measure: () => undefined, clearMarks() {}, clearMeasures() {},
+  now: N.now, timeOrigin, mark: () => undefined, measure: () => undefined, clearMarks() {}, clearMeasures() {},
   getEntriesByName: () => [], getEntriesByType: () => [], getEntries: () => [],
 });
 replace('reportError', web.reportError);

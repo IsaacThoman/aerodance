@@ -63,7 +63,10 @@ export function parseColor(input: string): RGBA | null {
   let c = cache.get(input);
   if (c === undefined) {
     c = parse(input);
-    if (cache.size > 4096) cache.clear();
+    if (cache.size >= 4096) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
     cache.set(input, c);
   }
   return c;

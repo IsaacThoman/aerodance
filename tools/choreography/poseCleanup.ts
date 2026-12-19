@@ -8,7 +8,11 @@ export interface CleanupOptions { startMs?: number; endMs?: number; playerId?: n
 const median = (values: number[]) => { values.sort((a,b) => a-b); return values.length ? values[Math.floor(values.length / 2)] : 0; };
 const reliable = (p: Landmark | undefined) => p != null && p.confidence !== null && p.confidence >= CLEANUP_SETTINGS.confidence;
 const torso = (p: Pose) => ({ x: (p.landmarks[23].x+p.landmarks[24].x)/2, y: (p.landmarks[23].y+p.landmarks[24].y)/2 });
-const LIMBS = [[11,13],[13,15],[12,14],[14,16],[23,25],[25,27],[24,26],[26,28]];
+const LIMBS: readonly (readonly [number, number])[] = [[11,13],[13,15],[12,14],[14,16],[23,25],[25,27],[24,26],[26,28]];
+const LIMBS_BY_JOINT: readonly (readonly (readonly [number, number])[])[] = Array.from(
+  { length: 33 },
+  (_, j) => LIMBS.filter(pair => pair[0] === j || pair[1] === j),
+);
 
 /** Offline, centered cleanup. Never mutates inputs, timing, or another player's slot. */
 export function cleanupPoses<T extends CleanupSample>(input: readonly T[], size: FrameSize, options: CleanupOptions = {}): { samples: T[]; counts: CleanupCounts } {
@@ -67,7 +71,7 @@ export function cleanupPoses<T extends CleanupSample>(input: readonly T[], size:
         const residual=distance(y,{x:x.x+(z.x-x.x)*alpha,y:x.y+(z.y-x.y)*alpha})/scale;
         const reversal=((y.x-x.x)*(z.x-y.x)*aspect*aspect+(y.y-x.y)*(z.y-y.y))<0;
         let badLimb=false;
-        if (residual>.35) for (const limb of LIMBS.filter(pair => pair.includes(j))) {
+        if (residual>.35) for (const limb of LIMBS_BY_JOINT[j]) {
           const [u,v]=limb;
           const baseline: number[]=[];
           for (let n=i-1;n>=0 && samples[i].takeTimeMs-samples[n].takeTimeMs<=500;n--)
@@ -82,7 +86,8 @@ export function cleanupPoses<T extends CleanupSample>(input: readonly T[], size:
     }
     const outputPose = (i:number) => samples[i].poses.find(p => p.playerId===id);
     const outputQuality = (i:number) => samples[i].quality!.find(q => q.playerId===id)!;
-    const repaired = new Set<string>();
+    const repaired = new Uint8Array(samples.length * 33);
+    let repairedCount = 0;
     const repairedFrames = new Set<number>();
     if (!options.smoothOnly) for (let j=0;j<33;j++) {
       let left=-1;
@@ -108,7 +113,8 @@ export function cleanupPoses<T extends CleanupSample>(input: readonly T[], size:
               pose.landmarks[j]={x:x.x+(y.x-x.x)*alpha,y:x.y+(y.y-x.y)*alpha,z:x.z+(y.z-x.z)*alpha,confidence:null};
               const quality=outputQuality(n);
               quality.landmarkOrigins[j]='gap-repaired'; quality.scoreEligible[j]=false; quality.reviewed=false;
-              repaired.add(`${n}:${j}`);
+              const repairedIdx = n * 33 + j;
+              if (!repaired[repairedIdx]) { repaired[repairedIdx] = 1; repairedCount++; }
             }
           }
         }
@@ -119,36 +125,70 @@ export function cleanupPoses<T extends CleanupSample>(input: readonly T[], size:
     const smoothingSegments: number[]=[];
     let smoothingGroup=0;
     samples.forEach((s,i) => { if (i && (segment[i]!==segment[i-1] || !original[i] || !original[i-1])) smoothingGroup++; smoothingSegments[i]=smoothingGroup; });
+    const sameWindow = options.windowMs != null;
+    const halfXY = (options.windowMs ?? 120) / 2;
+    const halfZ = 90;
     for (let i=0;i<samples.length;i++) {
       if (!selected(i)) continue;
       const pose=outputPose(i);
       if (!pose) continue;
       const quality=outputQuality(i);
+      const ti = samples[i].takeTimeMs, seg = smoothingSegments[i];
       for (let j=0;j<33;j++) {
-        if (repaired.has(`${i}:${j}`)) continue;
+        if (repaired[i * 33 + j]) continue;
         if (!valid[i][j]) { quality.scoreEligible[j]=false; quality.reviewed=false; counts.unresolvedJoints++; continue; }
         let changed=false;
-        for (const axis of ['x','y','z'] as const) {
-          const half=(options.windowMs ?? (axis==='z'?180:120))/2;
-          const neighbors: number[]=[];
-          for (let n=i;n>=0 && samples[i].takeTimeMs-samples[n].takeTimeMs<=half;n--) { if (smoothingSegments[n]!==smoothingSegments[i] || !valid[n][j]) break; neighbors.push(n); }
-          for (let n=i+1;n<samples.length && samples[n].takeTimeMs-samples[i].takeTimeMs<=half;n++) { if (smoothingSegments[n]!==smoothingSegments[i] || !valid[n][j]) break; neighbors.push(n); }
-          if (neighbors.length<3) continue;
-          let w=0,wt=0,wtt=0,wy=0,wty=0;
-          for (const n of neighbors) {
-            const t=(samples[n].takeTimeMs-samples[i].takeTimeMs)/half;
-            const weight=original[n]!.landmarks[j].confidence! * Math.exp(-2*t*t),value=original[n]!.landmarks[j][axis];
-            w+=weight; wt+=weight*t; wtt+=weight*t*t; wy+=weight*value; wty+=weight*t*value;
+        let lo = i, hi = i;
+        while (lo > 0 && ti - samples[lo - 1].takeTimeMs <= halfXY && smoothingSegments[lo - 1] === seg && valid[lo - 1][j]) lo--;
+        while (hi + 1 < samples.length && samples[hi + 1].takeTimeMs - ti <= halfXY && smoothingSegments[hi + 1] === seg && valid[hi + 1][j]) hi++;
+        if (hi - lo + 1 >= 3) {
+          let w = 0, wt = 0, wtt = 0, wx = 0, wtx = 0, wy = 0, wty = 0, wz = 0, wtz = 0;
+          for (let n = lo; n <= hi; n++) {
+            const t = (samples[n].takeTimeMs - ti) / halfXY;
+            const lm = original[n]!.landmarks[j];
+            const weight = lm.confidence! * Math.exp(-2 * t * t);
+            const wtVal = weight * t;
+            w += weight; wt += wtVal; wtt += wtVal * t;
+            wx += weight * lm.x; wtx += wtVal * lm.x;
+            wy += weight * lm.y; wty += wtVal * lm.y;
+            if (sameWindow) { wz += weight * lm.z; wtz += wtVal * lm.z; }
           }
-          const denominator=w*wtt-wt*wt;
-          if (denominator<=1e-12) continue;
-          const value=(wy*wtt-wty*wt)/denominator;
-          if (Math.abs(value-pose.landmarks[j][axis])>1/16384) { pose.landmarks[j][axis]=value; changed=true; }
+          const denominator = w * wtt - wt * wt;
+          if (denominator > 1e-12) {
+            const vx = (wx * wtt - wtx * wt) / denominator;
+            if (Math.abs(vx - pose.landmarks[j].x) > 1 / 16384) { pose.landmarks[j].x = vx; changed = true; }
+            const vy = (wy * wtt - wty * wt) / denominator;
+            if (Math.abs(vy - pose.landmarks[j].y) > 1 / 16384) { pose.landmarks[j].y = vy; changed = true; }
+            if (sameWindow) {
+              const vz = (wz * wtt - wtz * wt) / denominator;
+              if (Math.abs(vz - pose.landmarks[j].z) > 1 / 16384) { pose.landmarks[j].z = vz; changed = true; }
+            }
+          }
+        }
+        if (!sameWindow) {
+          while (lo > 0 && ti - samples[lo - 1].takeTimeMs <= halfZ && smoothingSegments[lo - 1] === seg && valid[lo - 1][j]) lo--;
+          while (hi + 1 < samples.length && samples[hi + 1].takeTimeMs - ti <= halfZ && smoothingSegments[hi + 1] === seg && valid[hi + 1][j]) hi++;
+          if (hi - lo + 1 >= 3) {
+            let w = 0, wt = 0, wtt = 0, wz = 0, wtz = 0;
+            for (let n = lo; n <= hi; n++) {
+              const t = (samples[n].takeTimeMs - ti) / halfZ;
+              const lm = original[n]!.landmarks[j];
+              const weight = lm.confidence! * Math.exp(-2 * t * t);
+              const wtVal = weight * t;
+              w += weight; wt += wtVal; wtt += wtVal * t;
+              wz += weight * lm.z; wtz += wtVal * lm.z;
+            }
+            const denominator = w * wtt - wt * wt;
+            if (denominator > 1e-12) {
+              const vz = (wz * wtt - wtz * wt) / denominator;
+              if (Math.abs(vz - pose.landmarks[j].z) > 1 / 16384) { pose.landmarks[j].z = vz; changed = true; }
+            }
+          }
         }
         if (changed) { quality.landmarkOrigins[j]='edited'; quality.reviewed=false; counts.smoothedJoints++; }
       }
     }
-    counts.repairedJoints+=repaired.size;
+    counts.repairedJoints+=repairedCount;
     for (let i=0;i<samples.length;i++) if (!original[i]) {
       let end=i; while (end+1<samples.length && !original[end+1]) end++;
       const run=Array.from({length:end-i+1},(_,k)=>i+k);

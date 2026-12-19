@@ -179,12 +179,27 @@ export interface SeenByProps {
 export function SeenBy({ views, children }: SeenByProps) {
   const group = useRef<THREE.Group>(null);
   const mask = views.reduce((m, i) => m | (1 << (VIEW_LAYER + i)), 0);
-  useFrame(() => {
-    group.current?.traverse((o) => {
-      o.layers.mask = mask;
-      o.castShadow = false;
-    });
-  });
+  useLayoutEffect(() => {
+    const root = group.current;
+    if (!root) return;
+    const watched = new Set<THREE.Object3D>();
+    const onChildAdded = (e: { child: THREE.Object3D }) => apply(e.child);
+    const apply = (node: THREE.Object3D) => {
+      node.traverse((o) => {
+        o.layers.mask = mask;
+        o.castShadow = false;
+        if (!watched.has(o)) {
+          watched.add(o);
+          o.addEventListener('childadded', onChildAdded);
+        }
+      });
+    };
+    apply(root);
+    return () => {
+      watched.forEach((o) => o.removeEventListener('childadded', onChildAdded));
+      watched.clear();
+    };
+  }, [mask, children]);
   return <group ref={group}>{children}</group>;
 }
 
@@ -332,12 +347,17 @@ export function MirrorCharacters({ fit = 'cover', rect, scale = 1, anchor = 'hip
   const scene = useMemo(() => new THREE.Scene(), []);
   const camera = useMemo(() => new THREE.OrthographicCamera(0, 1600, 0, -900, -2000, 2000), []);
   const anchors = useMemo((): RefObject<THREE.Group | null>[] => Array.from({ length: session.playerCount }, () => ({ current: null })), [session]);
+  const bufferSize = useMemo(() => new THREE.Vector2(), []);
   const shown = useRef({ visible, scale, anchor });
   shown.current = { visible, scale, anchor };
   useFrame(() => {
     if (!shown.current.visible || diagnostic('noui')) return;
     const { w, h } = displayDesign(size.width, size.height);
-    const input = session.followers.map((_, id) => session.calibration(id)).find(Boolean);
+    let input: TrackCalibration | null = null;
+    for (let id = 0; id < session.followers.length; id++) {
+      input = session.calibration(id);
+      if (input) break;
+    }
     if (!input) return;
     const area = cameraArea(rect?.w ?? w, rect?.h ?? h, input.inputWidth / input.inputHeight, fit);
     area.x += rect?.x ?? 0;
@@ -351,7 +371,7 @@ export function MirrorCharacters({ fit = 'cover', rect, scale = 1, anchor = 'hip
     gl.autoClear = false;
     gl.toneMapping = THREE.ACESFilmicToneMapping;
     if (rect) {
-      const buffer = gl.getSize(new THREE.Vector2());
+      const buffer = gl.getSize(bufferSize);
       gl.setScissorTest(true);
       gl.setScissor((rect.x / w) * buffer.x, (1 - (rect.y + rect.h) / h) * buffer.y, (rect.w / w) * buffer.x, (rect.h / h) * buffer.y);
     }

@@ -29,7 +29,6 @@ export default function Veil({ fade }: { fade: RefObject<Fade> }) {
     layer.material.opacity = v;
     const ac = gl.autoClear;
     gl.autoClear = false;
-    gl.clearDepth();
     gl.render(layer.scene, layer.camera);
     gl.autoClear = ac;
   }, 1.6);

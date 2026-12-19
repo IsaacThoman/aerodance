@@ -551,22 +551,64 @@ const HANDLERS: Record<string, Handler> = {
       const x = mirror ? 2 * about - v[0] : v[0];
       return roundPoint([x + offset[0], v[1] + offset[1], ...(v.length === 3 ? [v[2]!] : [])]);
     };
-    for (let r = 0; r < repeat; r++) {
-      const start = at + r * span, map = (t: number) => roundTime(start + (t - a) * scale);
-      for (const c of controls) {
-        const from = mirror && isPointControl(c) ? mirrorControl(c) : c;
-        const keys = (snapshot[from] ?? []).filter(k => inRange(k.t, [a, b]));
-        let existing = dst.channels[c] ?? [];
-        if (op.replace !== false) existing = existing.filter(k => !inRange(k.t, [start, start + span]));
-        for (const k of keys) existing = setKey(existing, { ...k, t: map(k.t), v: transform(c, k.v) } as AnyKey);
-        if (existing.length) dst.channels[c] = existing; else delete dst.channels[c];
+    for (const c of controls) {
+      const from = mirror && isPointControl(c) ? mirrorControl(c) : c;
+      const keys = (snapshot[from] ?? []).filter(k => inRange(k.t, [a, b]));
+      let existing = dst.channels[c] ?? [];
+      if (op.replace !== false) existing = existing.filter(k => !inRange(k.t, [at, at + repeat * span]));
+      const batch: AnyKey[] = [];
+      for (let r = 0; r < repeat; r++) {
+        const start = at + r * span, map = (t: number) => roundTime(start + (t - a) * scale);
+        if (op.replace !== false && r > 0) while (batch.length && inRange(batch[batch.length - 1].t, [start, start + span])) batch.pop();
+        for (const k of keys) {
+          const t = map(k.t);
+          const next: AnyKey = { t, v: transform(c, k.v) } as AnyKey;
+          if (k.interp && k.interp !== 'smooth') next.interp = k.interp;
+          if (k.ease && k.ease !== 'auto') next.ease = k.ease;
+          const prev = batch[batch.length - 1];
+          if (prev && Math.abs(prev.t - t) < TIME_EPS) {
+            if (!next.interp && prev.interp) next.interp = prev.interp;
+            if (!next.ease && prev.ease) next.ease = prev.ease;
+            batch[batch.length - 1] = next;
+          } else {
+            batch.push(next);
+          }
+        }
       }
-      if (op.contacts !== false) for (const c of source.contacts.filter(c => c.startMs >= a - TIME_EPS && c.endMs <= b + TIME_EPS)) {
-        const control = (mirror ? mirrorControl(c.control) : c.control) as Contact['control'];
-        const startMs = map(c.startMs), endMs = map(c.endMs);
-        target.contacts = target.contacts.filter(o => !(o.control === control && o.endMs > startMs && o.startMs < endMs));
-        target.contacts.push({ ...c, id: nextId('c', target.contacts.map(o => o.id)), control, startMs, endMs,
-          position: c.position ? transform(control, c.position) as PointValue : null });
+      if (batch.length) {
+        batch.sort((x, y) => x.t - y.t);
+        if (existing.length) {
+          const merged: AnyKey[] = [];
+          let ei = 0;
+          for (const k of batch) {
+            while (ei < existing.length && existing[ei].t <= k.t - TIME_EPS) merged.push(existing[ei++]);
+            let prev: AnyKey | undefined;
+            while (ei < existing.length && Math.abs(existing[ei].t - k.t) < TIME_EPS) prev = existing[ei++];
+            if (prev) {
+              const next: AnyKey = { t: k.t, v: k.v } as AnyKey;
+              const interp = k.interp ?? prev.interp, ease = k.ease ?? prev.ease;
+              if (interp && interp !== 'smooth') next.interp = interp;
+              if (ease && ease !== 'auto') next.ease = ease;
+              merged.push(next);
+            } else merged.push(k);
+          }
+          while (ei < existing.length) merged.push(existing[ei++]);
+          existing = merged;
+        } else existing = batch;
+      }
+      if (existing.length) dst.channels[c] = existing; else delete dst.channels[c];
+    }
+    if (op.contacts !== false) {
+      const srcContacts = source.contacts.filter(c => c.startMs >= a - TIME_EPS && c.endMs <= b + TIME_EPS);
+      for (let r = 0; r < repeat; r++) {
+        const start = at + r * span, map = (t: number) => roundTime(start + (t - a) * scale);
+        for (const c of srcContacts) {
+          const control = (mirror ? mirrorControl(c.control) : c.control) as Contact['control'];
+          const startMs = map(c.startMs), endMs = map(c.endMs);
+          target.contacts = target.contacts.filter(o => !(o.control === control && o.endMs > startMs && o.startMs < endMs));
+          target.contacts.push({ ...c, id: nextId('c', target.contacts.map(o => o.id)), control, startMs, endMs,
+            position: c.position ? transform(control, c.position) as PointValue : null });
+        }
       }
     }
     target.contacts.sort((x, y) => x.startMs - y.startMs);
@@ -911,7 +953,7 @@ function summarize(before: Dance, after: Dance, ops: number, notes: string[]): C
  * Applies ops in order to a copy of the dance and validates the result. Throws, naming the op,
  * if any op fails; the dance passed in is never changed.
  */
-export function applyOps(dance: Dance, ops: readonly unknown[], ctx: OpContext = {}): { dance: Dance; summary: ChangeSummary } {
+export function applyOps(dance: Dance, ops: readonly unknown[], ctx: OpContext = {}, options: { summarize?: boolean } = {}): { dance: Dance; summary: ChangeSummary } {
   if (!Array.isArray(ops) || !ops.length) fail('Expected a non-empty list of ops');
   const next = structuredClone(dance), notes: string[] = [];
   ops.forEach((raw, i) => {
@@ -923,7 +965,10 @@ export function applyOps(dance: Dance, ops: readonly unknown[], ctx: OpContext =
   });
   try { assertDance(next); }
   catch (e) { throw Error(`The edit would leave the dance invalid: ${e instanceof Error ? e.message : String(e)}`, { cause: e }); }
-  return { dance: next, summary: summarize(dance, next, ops.length, notes) };
+  const summary: ChangeSummary = options.summarize === false
+    ? { ops: ops.length, keys: { added: 0, changed: 0, removed: 0 }, dancers: [], range: null, notes }
+    : summarize(dance, next, ops.length, notes);
+  return { dance: next, summary };
 }
 /** Key channel names in a layer: controls in CONTROLS order, then groups. */
 export const channelNames = (layer: Layer) => Object.keys(layer.channels).sort((a, b) => {

@@ -99,12 +99,16 @@ export class Workspace extends Store {
       const metadata = resumable(await this.capture(projectId, takeId));
       if (await this.exists(`${folder}/sealed`) && metadata.take) return this.take(projectId, metadata.take);
       if (!count(request.batchCount, 1, 5000)) throw Error("Invalid batch count");
-      const parts: Uint8Array[] = [captureHead(metadata.header, metadata.sourceKind === "video" ? calibrationFrameOf(request.calibrationFrame) : undefined)];
-      for (let n = 0; n < request.batchCount; n++) {
-        try { parts.push(await this.files.read(`${folder}/batches/${n}.bin`)); }
-        catch (e) { if (isMissing(e)) throw Error("Missing/out-of-order recorder records", { cause: e }); throw e; }
-      }
-      const bytes = concatBytes(parts), capture = decodePoseFile(bytes);
+      const head = captureHead(metadata.header, metadata.sourceKind === "video" ? calibrationFrameOf(request.calibrationFrame) : undefined);
+      const batches = await Promise.all(
+        Array.from({ length: request.batchCount }, (_, n) =>
+          this.files.read(`${folder}/batches/${n}.bin`).catch((e: unknown) => {
+            if (isMissing(e)) throw Error("Missing/out-of-order recorder records", { cause: e });
+            throw e;
+          }),
+        ),
+      );
+      const bytes = concatBytes([head, ...batches]), capture = decodePoseFile(bytes);
       if (capture.times.length + capture.events.length !== request.recordCount) throw Error("Incomplete take");
       metadata.interruptionReason = typeof request.interruptionReason === "string" && request.interruptionReason ? request.interruptionReason : null;
       const result = takeFromRecords(capture, metadata);

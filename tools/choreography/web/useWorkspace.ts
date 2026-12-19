@@ -164,7 +164,8 @@ export function useWorkspace({ transport, source, connection, studio, captureMod
     return () => document.removeEventListener("visibilitychange", hidden);
   }, [recordingRef, stopRecording, transport]);
   useEffect(() => {
-    let frame: number;
+    if (!playing && !recording) return;
+    let frame = 0;
     const tick = () => {
       const clock = takeClock.current, take = takeRef.current;
       if (viewRef.current === "take" && clock && take) {
@@ -201,7 +202,7 @@ export function useWorkspace({ transport, source, connection, studio, captureMod
     };
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
-  }, [loop, selection, speed, projectRef, recordingTick, setError, transport]);
+  }, [playing, recording, loop, selection, speed, projectRef, recordingTick, setError, transport]);
   const showingLive = recording || view === "live";
   const showingTake = !recording && view === "take";
   const readOnly = showingLive || showingTake;

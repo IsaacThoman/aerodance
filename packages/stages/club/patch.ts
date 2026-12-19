@@ -9,6 +9,7 @@ uniform float uBeat;
 uniform float uPulse;
 uniform vec3 uBallPos;
 uniform float uBallRot;
+uniform vec2 uBallCosSin;
 uniform float uDots;
 uniform float uCalm;
 uniform float uSteady;
@@ -37,7 +38,8 @@ vec3 ballDots(vec3 wp, vec3 n) {
   float dist = length(d);
   d /= dist;
   float facing = smoothstep(0.0, 0.35, dot(n, -d));
-  float c = cos(uBallRot), s = sin(uBallRot);
+  if (facing <= 0.0) return vec3(0.0);
+  float c = uBallCosSin.x, s = uBallCosSin.y;
   vec3 r = vec3(c * d.x + s * d.z, d.y, -s * d.x + c * d.z);
   const float PI_ = 3.14159265;
   float lat = acos(clamp(r.y, -1.0, 1.0));
@@ -116,16 +118,40 @@ export function patchClub<M extends THREE.Material>(material: M, { key, uniforms
           (dots ? `totalEmissiveRadiance += ballDots(vClubWorld, normalize(vClubNormal)) * ${dots.toFixed(3)};\n` : ''),
       );
     if (shadowEmissive > 0) {
-      frag = frag.replace(
-        '#include <lights_fragment_end>',
-        /* glsl */ `#include <lights_fragment_end>
-        #if defined( USE_SHADOWMAP ) && NUM_DIR_LIGHT_SHADOWS > 0
-        {
-          float clubShadow = getShadow( directionalShadowMap[ 0 ], directionalLightShadows[ 0 ].shadowMapSize, directionalLightShadows[ 0 ].shadowIntensity, directionalLightShadows[ 0 ].shadowBias, directionalLightShadows[ 0 ].shadowRadius, vDirectionalShadowCoord[ 0 ] );
-          totalEmissiveRadiance *= mix(1.0 - ${shadowEmissive.toFixed(3)}, 1.0, clubShadow);
-        }
-        #endif`,
-      );
+      const dirShadowCall =
+        'directLight.color *= ( directLight.visible && receiveShadow ) ? getShadow( directionalShadowMap[ i ], directionalLightShadow.shadowMapSize, directionalLightShadow.shadowIntensity, directionalLightShadow.shadowBias, directionalLightShadow.shadowRadius, vDirectionalShadowCoord[ i ] ) : 1.0;';
+      if (THREE.ShaderChunk.lights_fragment_begin.includes(dirShadowCall)) {
+        const patchedLightsBegin =
+          'float clubShadow = 1.0;\nfloat clubDirShadow;\n' +
+          THREE.ShaderChunk.lights_fragment_begin.replace(
+            dirShadowCall,
+            /* glsl */ `clubDirShadow = ( directLight.visible && receiveShadow ) ? getShadow( directionalShadowMap[ i ], directionalLightShadow.shadowMapSize, directionalLightShadow.shadowIntensity, directionalLightShadow.shadowBias, directionalLightShadow.shadowRadius, vDirectionalShadowCoord[ i ] ) : 1.0;
+            directLight.color *= clubDirShadow;
+            #if UNROLLED_LOOP_INDEX == 0
+            clubShadow = clubDirShadow;
+            #endif`,
+          );
+        frag = frag
+          .replace('#include <lights_fragment_begin>', patchedLightsBegin)
+          .replace(
+            '#include <lights_fragment_end>',
+            /* glsl */ `#include <lights_fragment_end>
+            #if defined( USE_SHADOWMAP ) && NUM_DIR_LIGHT_SHADOWS > 0
+            totalEmissiveRadiance *= mix(1.0 - ${shadowEmissive.toFixed(3)}, 1.0, clubShadow);
+            #endif`,
+          );
+      } else {
+        frag = frag.replace(
+          '#include <lights_fragment_end>',
+          /* glsl */ `#include <lights_fragment_end>
+          #if defined( USE_SHADOWMAP ) && NUM_DIR_LIGHT_SHADOWS > 0
+          {
+            float clubShadow = getShadow( directionalShadowMap[ 0 ], directionalLightShadows[ 0 ].shadowMapSize, directionalLightShadows[ 0 ].shadowIntensity, directionalLightShadows[ 0 ].shadowBias, directionalLightShadows[ 0 ].shadowRadius, vDirectionalShadowCoord[ 0 ] );
+            totalEmissiveRadiance *= mix(1.0 - ${shadowEmissive.toFixed(3)}, 1.0, clubShadow);
+          }
+          #endif`,
+        );
+      }
     }
     shader.fragmentShader = frag;
   };

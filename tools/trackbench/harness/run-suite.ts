@@ -86,7 +86,13 @@ async function main() {
     // Each browser has its own GPU process; job slots share them round-robin.
     const browsers: Awaited<ReturnType<typeof launchGpu>>[] = [];
     try {
-      for (let i = 0; i < browserCount; i++) browsers.push(await launchGpu());
+      const launched = await Promise.allSettled(Array.from({ length: browserCount }, () => launchGpu()));
+      let launchError: unknown;
+      for (const r of launched) {
+        if (r.status === 'fulfilled') browsers.push(r.value);
+        else launchError ??= r.reason;
+      }
+      if (launchError !== undefined) throw launchError;
       failures = await runJobs(scenes, jobs, async (scene, slot) => {
         const start = performance.now();
         try {

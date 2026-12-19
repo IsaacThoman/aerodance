@@ -108,10 +108,11 @@ function folderFetcher(id: string, file: (path: string) => Promise<Uint8Array<Ar
  * An exported song's files from a ZIP: the one folder (or the archive's top level) holding
  * song.json, without the Finder's __MACOSX/ and .DS_Store extras, and its songId.
  */
-export async function readSongZip(file: Blob): Promise<{ name: string; files: Map<string, Uint8Array<ArrayBuffer>> }> {
-  if (file.size > MAX_BUNDLE_BYTES) throw Error('That file is too big to be a song.');
+export async function readSongZip(file: Blob | Uint8Array<ArrayBuffer>): Promise<{ name: string; files: Map<string, Uint8Array<ArrayBuffer>> }> {
+  const size = file instanceof Uint8Array ? file.byteLength : file.size;
+  if (size > MAX_BUNDLE_BYTES) throw Error('That file is too big to be a song.');
   let entries: Map<string, Uint8Array>;
-  try { entries = await readZip(new Uint8Array(await file.arrayBuffer()), MAX_BUNDLE_BYTES); }
+  try { entries = await readZip(file instanceof Uint8Array ? file : new Uint8Array(await file.arrayBuffer()), MAX_BUNDLE_BYTES); }
   catch (error) { throw Error(`That isn't a readable song ZIP (${errorText(error)}).`, { cause: error }); }
   const paths = [...entries.keys()].filter((path) => !ZIP_NOISE(path));
   if (paths.some((path) => /^([^/]+\/)?project\.json$/.test(path))) throw Error("That's a Dance Studio project backup. Import the ZIP that Export song makes.");
@@ -133,7 +134,7 @@ export async function readSongZip(file: Blob): Promise<{ name: string; files: Ma
 }
 
 /** Checks a Dance Studio export (ZIP) as fully as playing it would, then saves it. */
-export async function importSongZip(file: Blob, { store = songStore(), confirmReplace = () => false }: ImportOptions = {}): Promise<ImportResult> {
+export async function importSongZip(file: Blob | Uint8Array<ArrayBuffer>, { store = songStore(), confirmReplace = () => false }: ImportOptions = {}): Promise<ImportResult> {
   const { name, files } = await readSongZip(file);
   const lookup = async (path: string) => files.get(path);
   let entry: CatalogSong;
@@ -177,16 +178,15 @@ export interface SavedSong { entry: CatalogSong; damaged: boolean; }
 const text = (value: unknown) => (typeof value === 'string' ? value : '');
 /** Every saved song by title, checked again. */
 export async function listSavedSongs(store: CustomSongStore = songStore(), warn: (message: string) => void = console.warn): Promise<SavedSong[]> {
-  const songs: SavedSong[] = [];
-  for (const record of await store.all()) {
-    try { songs.push({ entry: await catalogEntry(record.id, savedFolder(store, record)), damaged: false }); }
+  const songs = await Promise.all((await store.all()).map(async (record): Promise<SavedSong> => {
+    try { return { entry: await catalogEntry(record.id, savedFolder(store, record)), damaged: false }; }
     catch (error) {
       warn(`Imported song ${record.id} is damaged: ${errorText(error)}`);
       // Named as best it can be; its revision and hash stay as saved, so removing it matches.
       const { entry } = record;
-      songs.push({ entry: { ...entry, id: record.id, title: text(entry.title) || record.id, artist: text(entry.artist) }, damaged: true });
+      return { entry: { ...entry, id: record.id, title: text(entry.title) || record.id, artist: text(entry.artist) }, damaged: true };
     }
-  }
+  }));
   return songs.sort((a, b) => a.entry.title.localeCompare(b.entry.title) || a.entry.id.localeCompare(b.entry.id));
 }
 /** The catalog entries of the saved songs that check out, by title. */
@@ -219,6 +219,7 @@ export function songStore(): CustomSongStore {
 }
 
 const DB_NAME = 'aerodance-custom-songs', SONGS = 'songs', FILES = 'files';
+const SONGS_ONLY = [SONGS] as const, FILES_ONLY = [FILES] as const, BOTH_STORES = [SONGS, FILES] as const;
 // Every file of a song: [id, path] keys, where any path sorts below an array.
 const songFiles = (id: string) => IDBKeyRange.bound([id], [id, []]);
 let shared: CustomSongStore | null = null;
@@ -259,27 +260,27 @@ export function indexedDBStore(): CustomSongStore {
   // Our own messages (already about saved songs) stand as they are.
   const unavailable = (error: unknown) => errorText(error).startsWith('Saved songs') ? error
     : Error(`Saved songs aren't available in this browser (${errorText(error)}).`, { cause: error });
-  const transaction = async (mode: IDBTransactionMode) => {
+  const transaction = async (stores: readonly string[], mode: IDBTransactionMode) => {
     const current = open();
-    try { return (await current).transaction([SONGS, FILES], mode); }
+    try { return (await current).transaction(stores, mode); }
     catch (error) {
       // A connection that closed before onclose arrived: open it again, once (callers finding
       // the same closed connection share the new one).
       if (!(error instanceof DOMException && error.name === 'InvalidStateError')) throw unavailable(error);
       if (opening === current) opening = null;
-      try { return (await open()).transaction([SONGS, FILES], mode); }
+      try { return (await open()).transaction(stores, mode); }
       catch (retry) { throw unavailable(retry); }
     }
   };
-  // Runs fn in one transaction over both stores; resolves with its result once it commits.
-  const run = async <T>(mode: IDBTransactionMode, fn: (songs: IDBObjectStore, files: IDBObjectStore) => () => T) => {
-    const tx = await transaction(mode);
+  // Runs fn in one transaction over the needed stores; resolves with its result once it commits.
+  const run = async <T>(stores: readonly string[], mode: IDBTransactionMode, fn: (tx: IDBTransaction) => () => T) => {
+    const tx = await transaction(stores, mode);
     return new Promise<T>((resolve, reject) => {
       const failed = (error: DOMException | null) => error?.name === 'QuotaExceededError' ? Error(quotaMessage)
         : Error(`Saved songs could not be ${mode === 'readonly' ? 'read' : 'saved'}${error?.message ? ` (${error.message})` : ''}.`, { cause: error });
       let result: () => T;
       // A value the browser won't store (Chromium's limit is about 127 MiB) throws here.
-      try { result = fn(tx.objectStore(SONGS), tx.objectStore(FILES)); }
+      try { result = fn(tx); }
       catch (error) {
         try { tx.abort(); } catch { /* already finished */ }
         reject(failed(error instanceof DOMException ? error : null));
@@ -293,28 +294,30 @@ export function indexedDBStore(): CustomSongStore {
   const record = (value: unknown): CustomSongRecord | undefined =>
     isObject(value) && typeof value.id === 'string' && isObject(value.entry) && value.sizes instanceof Map ? value as unknown as CustomSongRecord : undefined;
   shared = {
-    all: () => run('readonly', (songs) => {
-      const request = songs.getAll();
+    all: () => run(SONGS_ONLY, 'readonly', (tx) => {
+      const request = tx.objectStore(SONGS).getAll();
       return () => request.result.flatMap((value: unknown) => record(value) ?? []);
     }),
-    get: (id) => run('readonly', (songs) => {
-      const request = songs.get(id);
+    get: (id) => run(SONGS_ONLY, 'readonly', (tx) => {
+      const request = tx.objectStore(SONGS).get(id);
       return () => record(request.result);
     }),
-    file: (id, path) => run('readonly', (_, files) => {
-      const request = files.get([id, path]);
+    file: (id, path) => run(FILES_ONLY, 'readonly', (tx) => {
+      const request = tx.objectStore(FILES).get([id, path]);
       return () => {
         const value: unknown = request.result;
         return isObject(value) && value.bytes instanceof Uint8Array ? value.bytes as Uint8Array<ArrayBuffer> : undefined;
       };
     }),
-    put: (song, contents) => run('readwrite', (songs, files) => {
+    put: (song, contents) => run(BOTH_STORES, 'readwrite', (tx) => {
+      const songs = tx.objectStore(SONGS), files = tx.objectStore(FILES);
       files.delete(songFiles(song.id));
       for (const [path, bytes] of contents) files.put({ id: song.id, path, bytes });
       songs.put(song);
       return () => undefined;
     }),
-    delete: (id, only) => run('readwrite', (songs, files) => {
+    delete: (id, only) => run(BOTH_STORES, 'readwrite', (tx) => {
+      const songs = tx.objectStore(SONGS), files = tx.objectStore(FILES);
       let deleted = false;
       const request = songs.get(id);
       request.onsuccess = () => {

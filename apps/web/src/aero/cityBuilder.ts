@@ -33,12 +33,14 @@ export class CityBuilder {
   }
 
   box(k: CityMaterialKey, x: number, y: number, z: number, w: number, h: number, d: number, ry = 0) {
+    if (this.sink) return;
     const g = isStyleKey(k) ? facadeBox(w, h, d) : new THREE.BoxGeometry(w, h, d);
     if (ry) g.rotateY(ry);
     g.translate(x, y, z); this.add(k, g);
   }
 
   cyl(k: CityMaterialKey, x: number, y: number, z: number, r: number, h: number, seg = 28, r2 = r) {
+    if (this.sink) return;
     const g = new THREE.CylinderGeometry(r2, r, h, seg, 1);
     if (isStyleKey(k)) facadeCylinderUVs(g, r, h, seg);
     if (seg === 8) g.rotateY(Math.PI / 8);

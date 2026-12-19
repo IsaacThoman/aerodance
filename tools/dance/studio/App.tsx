@@ -29,17 +29,27 @@ import { RecordPanel, SourcesPanel } from './Sources.tsx';
 
 type Tab = 'edit' | 'song' | 'review';
 function useClockTime(clock: SongClock) {
-  const [time, setTime] = useState(0);
+  const [time, setTime] = useState(() => clock.now());
   useEffect(() => {
-    let frame = 0, last = -1;
+    let frame = 0, last = clock.now();
+    setTime(last);
+    const stop = () => { if (frame) { cancelAnimationFrame(frame); frame = 0; } };
     const tick = () => {
-      frame = requestAnimationFrame(tick);
+      frame = 0;
       const t = clock.now();
       // A few updates a second while playing; every change while paused.
       if (Math.abs(t - last) > (clock.playing ? 100 : 0.01)) { last = t; setTime(t); }
+      if (clock.playing) frame = requestAnimationFrame(tick);
     };
-    tick();
-    return () => cancelAnimationFrame(frame);
+    const sync = () => {
+      const t = clock.now();
+      if (Math.abs(t - last) > 0.01) { last = t; setTime(t); }
+      if (clock.playing) { if (!frame) frame = requestAnimationFrame(tick); }
+      else stop();
+    };
+    sync();
+    const unsub = clock.subscribe(sync);
+    return () => { unsub(); stop(); };
   }, [clock]);
   return time;
 }

@@ -1,5 +1,5 @@
 import type { CSSProperties } from 'react';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Canvas } from '@react-three/fiber';
 import Scene from './Scene.tsx';
 import MainMenu, { DEFAULT_PLAYERS } from './menu/MainMenu.tsx';
@@ -8,18 +8,12 @@ import MenuDancers from './menu/MenuDancers.tsx';
 import { loadSound, saveSound } from './menu/soundSettings.ts';
 import { loadGraphics, saveGraphics } from './menu/graphicsSettings.ts';
 import { applySound, duckMenuMusic } from './audio/mixer.ts';
-import SongSelect from './game/SongSelect.tsx';
 import type { SongScreen } from './game/SongSelect.tsx';
 import { CAST_LIFT, CAST_SHIFT } from './game/layout.ts';
-import GameScreen from './game/GameScreen.tsx';
-import ResultsScreen from './game/ResultsScreen.tsx';
-import { GameSession } from './game/GameSession.ts';
-import type { GamePhase, SongRoutine } from './game/GameSession.ts';
+import type { GamePhase, GameSession, SongRoutine } from './game/GameSession.ts';
 import { recordResults } from './game/bestScores.ts';
 import { PLAYERS, leadersOf, winnerOf } from './game/results.ts';
 import type { ResultsShow } from './game/results.ts';
-import StageView from './stage/StageView.tsx';
-import StatsOverlay from './stats/StatsOverlay.tsx';
 import { diagnostic } from './diagnostics.ts';
 import type { StageState } from './stage/StageView.tsx';
 import type { LoadedSongBundle } from './songs/loadBundle.ts';
@@ -27,26 +21,37 @@ import { resolveStage } from '../../../packages/stages/catalog.ts';
 import type { PlayerCount } from '../../../packages/pose/choreography.ts';
 import type { Cast } from '../../../packages/pose/song.ts';
 import { CameraInput } from './pose/CameraInput.ts';
-import { ReplayPoseSource, parseRecording } from './pose/ReplayPoseSource.ts';
+import type { ReplayPoseSource } from './pose/ReplayPoseSource.ts';
 import type { PoseSource } from './pose/PoseSource.ts';
 import { DISPLAY_MODES, displayModeFor } from './display.ts';
 import FixedRenderResolution from './FixedRenderResolution.tsx';
 import { isBackgroundId } from './backdrop/backgrounds.ts';
 import type { DisplayMode } from './display.ts';
 import { transferCode } from './songs/transferLink.ts';
-import MinigameSelect from './minigames/MinigameSelect.tsx';
 import type { MinigameSelectProps } from './minigames/MinigameSelect.tsx';
-import MinigameScreen from './minigames/MinigameScreen.tsx';
-import MinigameResults from './minigames/MinigameResults.tsx';
 import type { MinigameResultsShow } from './minigames/MinigameResults.tsx';
-import MinigameView from './minigames/MinigameView.tsx';
-import { MinigameSession } from './minigames/MinigameSession.ts';
-import { prepareSessionRecording, SessionRecording } from './minigames/sessionRecording.ts';
-import SessionRecordingOverlay from './minigames/SessionRecordingOverlay.tsx';
+import type { MinigameSession } from './minigames/MinigameSession.ts';
 import { recordMinigameBest } from './minigames/bestScores.ts';
 import type { MinigameDefinition, MinigamePhase } from './minigames/types.ts';
 import type { MinigameOptionValues } from './minigames/options.ts';
-import { createPuppetInput } from './pose/puppet/puppetCamera.ts';
+
+const isTvos = typeof __TVOS__ !== 'undefined' && __TVOS__;
+
+// Secondary screens and optional overlays load on demand so the initial menu stays lean.
+const loadSongSelect = () => import('./game/SongSelect.tsx');
+const loadStageView = () => import('./stage/StageView.tsx');
+const loadGameSession = () => import('./game/GameSession.ts');
+const loadMinigameSession = () => import('./minigames/MinigameSession.ts');
+const SongSelect = lazy(loadSongSelect);
+const StageView = lazy(loadStageView);
+const GameScreen = lazy(() => import('./game/GameScreen.tsx'));
+const ResultsScreen = lazy(() => import('./game/ResultsScreen.tsx'));
+const MinigameSelect = lazy(() => import('./minigames/MinigameSelect.tsx'));
+const MinigameScreen = lazy(() => import('./minigames/MinigameScreen.tsx'));
+const MinigameResults = lazy(() => import('./minigames/MinigameResults.tsx'));
+const MinigameView = lazy(() => import('./minigames/MinigameView.tsx'));
+const StatsOverlay = lazy(() => import('./stats/StatsOverlay.tsx'));
+const SessionRecordingOverlay = isTvos ? null : lazy(() => import('./minigames/SessionRecordingOverlay.tsx'));
 
 // ?input=ghost plays with an autoplay ghost that copies the routine (?ghostLagMs=300 dances
 // late); ?input=recording&recording=<url> replays a pose recording. ?record downloads each
@@ -63,16 +68,6 @@ if (startTransfer) {
   const search = params.toString();
   history.replaceState(history.state, '', `${location.pathname}${search ? `?${search}` : ''}${location.hash}`);
 }
-function replaySource() {
-  const input = params.get('input');
-  if (input === 'ghost') return new ReplayPoseSource({ mode: 'ghost', lagMs: Number(params.get('ghostLagMs')) || 0 });
-  const recording = params.get('recording');
-  if (input !== 'recording' || !recording) return null;
-  const source = new ReplayPoseSource({ mode: 'recording' });
-  fetch(recording).then((r) => r.arrayBuffer()).then((bytes) => { source.recording = parseRecording(new Uint8Array(bytes)); })
-    .catch((err: unknown) => console.error('pose recording could not load:', err instanceof Error ? err.message : err));
-  return source;
-}
 
 const backgroundParam = params.get('background');
 const BACKGROUND_PARAM = isBackgroundId(backgroundParam) ? backgroundParam : null;
@@ -86,7 +81,12 @@ function download(name: string, bytes: Uint8Array<ArrayBuffer>) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export default function App() {
+export interface AppProps {
+  initialSource?: CameraInput;
+  initialReplay?: ReplayPoseSource | null;
+}
+
+export default function App({ initialSource, initialReplay = null }: AppProps = {}) {
   const viewport = useRef<HTMLDivElement>(null);
   // Settings → Graphics picks 4:3 or 16:9, or Auto: the one that fills more of the screen.
   const [graphics, setGraphics] = useState(loadGraphics);
@@ -110,9 +110,22 @@ export default function App() {
   // The players screen's dial; it only becomes playerCount once Let's dance is pressed.
   const [dialCount, setDialCount] = useState<PlayerCount>(DEFAULT_PLAYERS);
   // The live camera (this computer's webcam, a paired phone, or ?input=puppet's puppet camera), with optional URL replay.
-  const [source] = useState(() => (params.get('input') === 'puppet' ? createPuppetInput(params) : new CameraInput()));
-  const [replay] = useState(replaySource);
+  const [source] = useState(() => initialSource ?? new CameraInput());
+  const replay = initialReplay;
   const activeSource: PoseSource = replay ?? source;
+  // Latch secondary screen mounts on first visit so initial boot stays light while exit fades remain smooth.
+  const mounted = useRef({ songs: false, game: false, stage: false, minigames: false, minigame: false }).current;
+  if (screen === 'songs') mounted.songs = true;
+  if (screen === 'game') mounted.game = true;
+  if (screen === 'minigames') mounted.minigames = true;
+  if (screen === 'minigame') mounted.minigame = true;
+  // Prefetch Song Select & StageView when entering Players so pressing Let's dance is instant.
+  useEffect(() => {
+    if (menuShown === 'players') { void loadSongSelect(); void loadStageView(); void loadGameSession(); }
+  }, [menuShown]);
+  useEffect(() => {
+    if (screen === 'minigames') void loadMinigameSession();
+  }, [screen]);
   // Song Select's preview: the routine to dance, and how its stage is doing. On the dancers
   // screen the stage camera faces the dancers instead of circling them, raised above the pills.
   const [preview, setPreview] = useState<SongRoutine | null>(null);
@@ -176,8 +189,9 @@ export default function App() {
     setScreen('menu');
   }, []);
   // The round itself: a session with that many players and its settings, shown.
-  const beginMinigame = useCallback((game: MinigameDefinition, count: PlayerCount, options?: MinigameOptionValues) => {
-    const session = new MinigameSession({ game, playerCount: count, source: activeSource, options });
+  const beginMinigame = useCallback(async (game: MinigameDefinition, count: PlayerCount, options?: MinigameOptionValues) => {
+    const { MinigameSession: Session } = await loadMinigameSession();
+    const session = new Session({ game, playerCount: count, source: activeSource, options });
     // In development (and with the puppet camera), window.minigame is the round, for poking at
     // from play.ts: `eval "minigame.players[0].body[16]"`.
     if (import.meta.env.DEV || params.get('input') === 'puppet') Reflect.set(window, 'minigame', session);
@@ -194,22 +208,23 @@ export default function App() {
   const startMinigame = useCallback((game: MinigameDefinition, count: PlayerCount, options?: MinigameOptionValues) => {
     // ?record=session asks where to save first (from Play's own click), and waits for the camera
     // to settle on the player count so the video is one stream; otherwise the round starts at once.
-    if (params.get('record') === 'session' && activeSource === source) {
+    if (!isTvos && params.get('record') === 'session' && activeSource === source) {
       if (startingMinigame.current) return;
       startingMinigame.current = true;
       replay?.setPlayerCount(count);
       void (async () => {
         try {
+          const { prepareSessionRecording, SessionRecording } = await import('./minigames/sessionRecording.ts');
           const destination = await prepareSessionRecording();
           await source.setPlayerCount(count).catch(() => {});
-          new SessionRecording(beginMinigame(game, count, options), source, destination);
+          new SessionRecording(await beginMinigame(game, count, options), source, destination);
         } finally { startingMinigame.current = false; }
       })();
       return;
     }
     replay?.setPlayerCount(count);
     source.setPlayerCount(count).catch(() => {});
-    beginMinigame(game, count, options);
+    void beginMinigame(game, count, options);
   }, [source, replay, activeSource, beginMinigame]);
   const endMinigame = useCallback(() => {
     setMinigame((session) => { session?.dispose(); return null; });
@@ -245,13 +260,15 @@ export default function App() {
   // Dance! on Song Select: a new GameSession for the bundle and the dancers the players follow,
   // on the song's stage.
   const startGame = useCallback((bundle: LoadedSongBundle, cast: Cast) => {
-    const session = new GameSession({ bundle, playerCount, cast, source: activeSource, record: params.has('record') && params.get('record') !== 'session' });
-    resultsShow.current = null;
-    setGame(session);
-    setGamePhase(session.phase);
-    setScreen('game');
-    duckMenuMusic(true);
-    session.load();
+    void loadGameSession().then(({ GameSession: Session }) => {
+      const session = new Session({ bundle, playerCount, cast, source: activeSource, record: params.has('record') && params.get('record') !== 'session' });
+      resultsShow.current = null;
+      setGame(session);
+      setGamePhase(session.phase);
+      setScreen('game');
+      duckMenuMusic(true);
+      session.load();
+    });
   }, [playerCount, activeSource]);
   const endGame = useCallback(() => {
     setGame((session) => { session?.dispose(); return null; });
@@ -310,7 +327,9 @@ export default function App() {
   const minigameScene = screen === 'minigame' && minigame ? minigame.game.scene ?? 'menu' : null;
   const minigameStage = typeof minigameScene === 'object' && minigameScene && 'stage' in minigameScene ? minigameScene.stage : null;
   const minigameBackground = typeof minigameScene === 'object' && minigameScene && 'background' in minigameScene ? minigameScene.background : null;
-  const minigameView = minigame ? <MinigameView key={minigame.key} session={minigame} /> : null;
+  const minigameView = minigame ? <Suspense fallback={null}><MinigameView key={minigame.key} session={minigame} /></Suspense> : null;
+  const stageActive = (songsOpen && !!preview) || screen === 'game' || !!minigameStage;
+  if (stageActive) mounted.stage = true;
 
   return (
     <div ref={viewport} className="display-viewport">
@@ -318,24 +337,29 @@ export default function App() {
         <Canvas dpr={1} flat gl={{ antialias: false }} camera={{ fov: 66, near: 0.3, far: 6500 }}>
           <FixedRenderResolution />
           <Scene paused={stage.showing} background={minigameBackground ?? background} />
-          <StageView
-            active={(songsOpen && !!preview) || screen === 'game' || !!minigameStage}
-            orbiting={songsOpen && !!preview && songScreen !== 'dancers'}
-            lift={songsOpen && !!preview && songScreen === 'dancers' ? CAST_LIFT : 0}
-            shift={songsOpen && !!preview && songScreen === 'dancers' ? CAST_SHIFT : 0}
-            stageId={minigameStage ?? stageId}
-            routine={minigameStage ? null : game ? gameRoutine : preview}
-            results={resultsVisible ? resultsShow : null}
-            live={gameLive}
-            dancers={!minigameStage}
-            onState={setStage}
-          >
-            {minigameStage && minigameView}
-          </StageView>
+          {mounted.stage && (
+            <Suspense fallback={null}>
+              <StageView
+                active={stageActive}
+                orbiting={songsOpen && !!preview && songScreen !== 'dancers'}
+                lift={songsOpen && !!preview && songScreen === 'dancers' ? CAST_LIFT : 0}
+                shift={songsOpen && !!preview && songScreen === 'dancers' ? CAST_SHIFT : 0}
+                stageId={minigameStage ?? stageId}
+                routine={minigameStage ? null : game ? gameRoutine : preview}
+                results={resultsVisible ? resultsShow : null}
+                live={gameLive}
+                dancers={!minigameStage}
+                onState={setStage}
+              >
+                {minigameStage && minigameView}
+              </StageView>
+            </Suspense>
+          )}
           {!minigameStage && minigameView}
           <MenuDancers
             visible={((menuOpen && menuShown !== 'settings' && menuShown !== 'transfer') || songsOpen || screen === 'minigames') && !diagnostic('nodancers')}
             raised={songsOpen}
+            preloadAll={(menuOpen && menuShown === 'players') || songsOpen || screen === 'minigames'}
             // One dancer per player: the dial's count on the players screen, the chosen count on
             // Song Select and minigame previews, and the duet everywhere else.
             count={screen === 'minigames' ? minigamePreviewPlayers ?? 2 : songsOpen ? playerCount : menuOpen && menuShown === 'players' ? dialCount : 2}
@@ -355,60 +379,80 @@ export default function App() {
             graphics={graphics}
             onGraphicsChange={setGraphics}
           />
-          <SongSelect
-            visible={songsOpen}
-            playerCount={playerCount}
-            source={activeSource}
-            onBack={leaveSongs}
-            stageState={stage}
-            onPreviewChange={setPreview}
-            onScreenChange={setSongScreen}
-            onDance={startGame}
-          />
-          <GameScreen
-            visible={screen === 'game' && !!game}
-            session={game}
-            camera={source}
-            onQuit={quitGame}
-            onRetry={retryGame}
-          />
-          <ResultsScreen
-            visible={resultsVisible}
-            show={resultsShow}
-            song={game?.bundle.song}
-            onQuit={quitGame}
-            onRetry={retryGame}
-          />
-          <MinigameSelect
-            visible={screen === 'minigames'}
-            open={minigameOpen}
-            players={playerCount}
-            onPreviewPlayersChange={setMinigamePreviewPlayers}
-            onBack={leaveMinigames}
-            onPlay={startMinigame}
-          />
-          {params.get('record') === 'session' && <SessionRecordingOverlay />}
-          <MinigameScreen
-            visible={screen === 'minigame' && !!minigame}
-            session={minigame}
-            camera={source}
-            onQuit={quitMinigame}
-            onRetry={retryMinigame}
-          />
-          <MinigameResults
-            visible={screen === 'minigame' && minigamePhase === 'results'}
-            show={minigameResults}
-            onQuit={quitMinigame}
-            onRetry={retryMinigame}
-          />
+          {mounted.songs && (
+            <Suspense fallback={null}>
+              <SongSelect
+                visible={songsOpen}
+                playerCount={playerCount}
+                source={activeSource}
+                onBack={leaveSongs}
+                stageState={stage}
+                onPreviewChange={setPreview}
+                onScreenChange={setSongScreen}
+                onDance={startGame}
+              />
+            </Suspense>
+          )}
+          {mounted.game && (
+            <Suspense fallback={null}>
+              <GameScreen
+                visible={screen === 'game' && !!game}
+                session={game}
+                camera={source}
+                onQuit={quitGame}
+                onRetry={retryGame}
+              />
+              <ResultsScreen
+                visible={resultsVisible}
+                show={resultsShow}
+                song={game?.bundle.song}
+                onQuit={quitGame}
+                onRetry={retryGame}
+              />
+            </Suspense>
+          )}
+          {mounted.minigames && (
+            <Suspense fallback={null}>
+              <MinigameSelect
+                visible={screen === 'minigames'}
+                open={minigameOpen}
+                players={playerCount}
+                onPreviewPlayersChange={setMinigamePreviewPlayers}
+                onBack={leaveMinigames}
+                onPlay={startMinigame}
+              />
+            </Suspense>
+          )}
+          {!isTvos && SessionRecordingOverlay && params.get('record') === 'session' && (
+            <Suspense fallback={null}><SessionRecordingOverlay /></Suspense>
+          )}
+          {mounted.minigame && (
+            <Suspense fallback={null}>
+              <MinigameScreen
+                visible={screen === 'minigame' && !!minigame}
+                session={minigame}
+                camera={source}
+                onQuit={quitMinigame}
+                onRetry={retryMinigame}
+              />
+              <MinigameResults
+                visible={screen === 'minigame' && minigamePhase === 'results'}
+                show={minigameResults}
+                onQuit={quitMinigame}
+                onRetry={retryMinigame}
+              />
+            </Suspense>
+          )}
           {statsMode !== 'off' && (
-            <StatsOverlay
-              mode={statsMode}
-              source={activeSource}
-              game={game}
-              screen={menuOpen ? `menu/${menuShown}` : songsOpen ? 'songs' : screen === 'minigames' ? 'minigames'
-                : screen === 'minigame' ? `minigame/${minigamePhase ?? 'loading'}` : `game/${gamePhase ?? 'loading'}`}
-            />
+            <Suspense fallback={null}>
+              <StatsOverlay
+                mode={statsMode}
+                source={activeSource}
+                game={game}
+                screen={menuOpen ? `menu/${menuShown}` : songsOpen ? 'songs' : screen === 'minigames' ? 'minigames'
+                  : screen === 'minigame' ? `minigame/${minigamePhase ?? 'loading'}` : `game/${gamePhase ?? 'loading'}`}
+              />
+            </Suspense>
           )}
         </Canvas>
       </div>

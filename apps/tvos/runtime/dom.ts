@@ -95,15 +95,31 @@ export class EventTargetShim {
     const handler = (this as unknown as Record<string, unknown>)[`on${event.type}`];
     if (!list?.length && typeof handler !== 'function') return;
     event.currentTarget = this;
-    for (const l of list ? list.slice() : []) {
-      if (phase === 1 && !l.capture) continue;
-      if (phase === 3 && l.capture) continue;
-      if (l.once) this.removeEventListener(event.type, l.fn, { capture: l.capture });
-      try {
-        if (typeof l.fn === 'function') l.fn.call(this, event as unknown as Event);
-        else l.fn.handleEvent(event as unknown as Event);
-      } catch (e) { reportError(e); }
-      if (event._stopNow) return;
+    if (list && list.length) {
+      if (list.length === 1) {
+        const l = list[0];
+        if ((phase !== 1 || l.capture) && (phase !== 3 || !l.capture)) {
+          if (l.once) this.removeEventListener(event.type, l.fn, { capture: l.capture });
+          try {
+            if (typeof l.fn === 'function') l.fn.call(this, event as unknown as Event);
+            else l.fn.handleEvent(event as unknown as Event);
+          } catch (e) { reportError(e); }
+          if (event._stopNow) return;
+        }
+      } else {
+        const copy = list.slice();
+        for (let i = 0; i < copy.length; i++) {
+          const l = copy[i];
+          if (phase === 1 && !l.capture) continue;
+          if (phase === 3 && l.capture) continue;
+          if (l.once) this.removeEventListener(event.type, l.fn, { capture: l.capture });
+          try {
+            if (typeof l.fn === 'function') l.fn.call(this, event as unknown as Event);
+            else l.fn.handleEvent(event as unknown as Event);
+          } catch (e) { reportError(e); }
+          if (event._stopNow) return;
+        }
+      }
     }
     if (phase !== 1 && typeof handler === 'function') {
       try { (handler as (e: EventShim) => void).call(this, event); } catch (e) { reportError(e); }
@@ -111,12 +127,18 @@ export class EventTargetShim {
   }
   dispatchEvent(event: EventShim) {
     event.target = this; event.srcElement = this;
-    const path: EventTargetShim[] = [];
-    for (let t = this._parentTarget(); t; t = t._parentTarget()) path.push(t);
-    event.eventPhase = 1;
-    for (let i = path.length - 1; i >= 0 && !event._stop; i--) path[i]._invoke(event, 1);
-    if (!event._stop) { event.eventPhase = 2; this._invoke(event, 2); }
-    if (event.bubbles) { event.eventPhase = 3; for (let i = 0; i < path.length && !event._stop; i++) path[i]._invoke(event, 3); }
+    const parent = this._parentTarget();
+    if (!parent) {
+      event.eventPhase = 2;
+      this._invoke(event, 2);
+    } else {
+      const path: EventTargetShim[] = [];
+      for (let t: EventTargetShim | null = parent; t; t = t._parentTarget()) path.push(t);
+      event.eventPhase = 1;
+      for (let i = path.length - 1; i >= 0 && !event._stop; i--) path[i]._invoke(event, 1);
+      if (!event._stop) { event.eventPhase = 2; this._invoke(event, 2); }
+      if (event.bubbles) { event.eventPhase = 3; for (let i = 0; i < path.length && !event._stop; i++) path[i]._invoke(event, 3); }
+    }
     event.eventPhase = 0; event.currentTarget = null;
     return !event.defaultPrevented;
   }

@@ -59,7 +59,7 @@ export function createAeroWorld({ renderer, scene, camera, speed = 1, start = 0.
     return result;
   };
   const sky = part('sky', () => buildSky(ctx));
-  buildLights(ctx);
+  const sunLight = buildLights(ctx);
   const path = createFlightPath(ctx.random);
   const ground = part('ground', () => buildGround(ctx));
 
@@ -77,7 +77,7 @@ export function createAeroWorld({ renderer, scene, camera, speed = 1, start = 0.
 
   const lake = part('lake', () => buildLake(ctx, pondNormals, materials.capglass));
   const lamps = part('lamps', () => buildStreetLamps(ctx));
-  const trees = part('trees', () => buildTrees(ctx, path, { city: cityTrees, district: districtTrees }));
+  const trees = part('trees', () => buildTrees(ctx, path, { city: cityTrees, district: districtTrees }, sunLight));
   part('traffic', () => buildTraffic(ctx));
   const grass = part('grass', () => buildMeadowGrass(ctx, path));
   const flowers = part('flowers', () => buildFlowers(ctx, path));
@@ -110,7 +110,18 @@ export function createAeroWorld({ renderer, scene, camera, speed = 1, start = 0.
   renderer.compile(scene, camera);
   {
     const probe = new THREE.WebGLRenderTarget(1, 1), target = renderer.getRenderTarget();
-    renderer.setRenderTarget(probe); renderer.compile(scene, camera); renderer.setRenderTarget(target);
+    // renderer.compile() traverses all children regardless of .visible, so temporarily exclude
+    // unreflected parts and the water mesh itself while compiling for the linear reflection target.
+    const skip = new Set<THREE.Object3D>([...lake.unreflected, lake.water]);
+    const savedChildren = ctx.root.children;
+    ctx.root.children = savedChildren.filter((o) => !skip.has(o));
+    try {
+      renderer.setRenderTarget(probe);
+      renderer.compile(scene, camera);
+    } finally {
+      ctx.root.children = savedChildren;
+      renderer.setRenderTarget(target);
+    }
     renderer.compile(flare.scene, flare.camera);
     probe.dispose();
   }
@@ -124,6 +135,7 @@ export function createAeroWorld({ renderer, scene, camera, speed = 1, start = 0.
   renderer.shadowMap.needsUpdate = true;
 
   const frustum = new THREE.Frustum(), viewProjection = new THREE.Matrix4();
+  let flareAspect = -1;
 
   function update(delta: number) {
     if (disposed) return;
@@ -138,9 +150,10 @@ export function createAeroWorld({ renderer, scene, camera, speed = 1, start = 0.
     if (on('flowers')) flowers.update(frustum);
     if (on('tulips')) tulips.update(frustum);
     sky.follow(camera);
-    clouds.update(dt, camera);
+    const reflectActive = lake.reflect && on('lake') && (camera.position.z < 280 || camera.position.y > 60);
+    clouds.update(dt, camera, frustum, reflectActive);
     lake.update(t, dt, camera);
-    if (on('trees')) trees.update(camera);
+    if (on('trees')) trees.update(camera, frustum);
     if (on('balloons')) balloons.update(t, dt);
     if (on('bubbles')) bubbles.update(t, dt, camera, frustum);
     if (on('sparkles')) sparkles.update(t);
@@ -153,12 +166,19 @@ export function createAeroWorld({ renderer, scene, camera, speed = 1, start = 0.
 
   function render() {
     if (disposed) return;
-    const oCam = flare.camera;
-    oCam.left = -camera.aspect; oCam.right = camera.aspect; oCam.updateProjectionMatrix();
     const ac = renderer.autoClear;
     renderer.autoClear = false;
     trees.beforeRender(renderer);
-    renderer.clear(); renderer.render(scene, camera); renderer.clearDepth(); renderer.render(flare.scene, oCam);
+    renderer.clear();
+    renderer.render(scene, camera);
+    if (on('flare') && flare.visible) {
+      const oCam = flare.camera;
+      if (flareAspect !== camera.aspect) {
+        flareAspect = camera.aspect;
+        oCam.left = -flareAspect; oCam.right = flareAspect; oCam.updateProjectionMatrix();
+      }
+      renderer.render(flare.scene, oCam);
+    }
     renderer.autoClear = ac;
   }
 

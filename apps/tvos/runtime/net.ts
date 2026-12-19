@@ -3,7 +3,7 @@
 // that stands in for WebRTC, which there is none of here).
 import { native } from './native.ts';
 import { EventShim, EventTargetShim } from './dom.ts';
-import { BlobShim, TextDecoderShim, TextEncoderShim, URLShim, pageUrl, setTimeoutShim } from './web.ts';
+import { BlobShim, TextDecoderShim, URLShim, pageUrl, setTimeoutShim } from './web.ts';
 
 /** The commands of native.net (src/Net.mm). */
 const NET = { socketOpen: 1, socketSend: 2, socketClose: 3, streamOpen: 4, streamClose: 5 } as const;
@@ -25,12 +25,26 @@ export class CloseEventShim extends EventShim {
   }
 }
 
-const absolute = (url: string | URLShim) => new URLShim(String(url), pageUrl).href;
+function utf8ByteLength(s: string): number {
+  let bytes = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x80) bytes += 1;
+    else if (c < 0x800) bytes += 2;
+    else if (c >= 0xd800 && c < 0xdc00 && i + 1 < s.length) {
+      const d = s.charCodeAt(i + 1);
+      if (d >= 0xdc00 && d < 0xe000) { bytes += 4; i++; }
+      else bytes += 3;
+    } else bytes += 3;
+  }
+  return bytes;
+}
 
 export class WebSocketShim extends EventTargetShim {
   static readonly CONNECTING = 0; static readonly OPEN = 1; static readonly CLOSING = 2; static readonly CLOSED = 3;
   readonly CONNECTING = 0; readonly OPEN = 1; readonly CLOSING = 2; readonly CLOSED = 3;
   readonly url: string;
+  readonly _origin: string;
   readonly protocol = ''; readonly extensions = '';
   readyState = 0;
   /** Bytes handed to send() that haven't gone out yet. */
@@ -43,7 +57,9 @@ export class WebSocketShim extends EventTargetShim {
   _id: number;
   constructor(url: string | URLShim) {
     super();
-    this.url = absolute(url);
+    const parsed = new URLShim(String(url), pageUrl);
+    this.url = parsed.href;
+    this._origin = parsed.origin;
     if (!/^wss?:/.test(this.url)) throw new SyntaxError(`WebSocket: not a ws: or wss: URL: ${this.url}`);
     const callback: NetCallback = (kind, a, b) => this._event(kind, a, b);
     this._id = net(NET.socketOpen, this.url, callback) as number;
@@ -57,7 +73,7 @@ export class WebSocketShim extends EventTargetShim {
     } else if (kind === 'text' || kind === 'binary') {
       if (this.readyState !== 1) return;
       const data = kind === 'text' ? a : this.binaryType === 'arraybuffer' ? a : new BlobShim([a as ArrayBuffer]);
-      this.dispatchEvent(new MessageEventShim('message', { data, origin: new URLShim(this.url).origin }));
+      this.dispatchEvent(new MessageEventShim('message', { data, origin: this._origin }));
     } else if (kind === 'sent') {
       this.bufferedAmount = Math.max(0, this.bufferedAmount - (a as number));
     } else if (kind === 'close') {
@@ -75,7 +91,7 @@ export class WebSocketShim extends EventTargetShim {
     if (this.readyState === 0) throw new Error('InvalidStateError: the WebSocket is still connecting');
     if (this.readyState !== 1) return;
     const payload = data instanceof BlobShim ? data._bytes : data;
-    this.bufferedAmount += typeof payload === 'string' ? new TextEncoderShim().encode(payload).byteLength : payload.byteLength;
+    this.bufferedAmount += typeof payload === 'string' ? utf8ByteLength(payload) : payload.byteLength;
     net(NET.socketSend, this._id, payload);
   }
   close(code = 1000, reason = '') {
@@ -91,6 +107,7 @@ export class EventSourceShim extends EventTargetShim {
   static readonly CONNECTING = 0; static readonly OPEN = 1; static readonly CLOSED = 2;
   readonly CONNECTING = 0; readonly OPEN = 1; readonly CLOSED = 2;
   readonly url: string;
+  readonly _origin: string;
   readonly withCredentials = false;
   readyState = 0;
   onopen: ((e: EventShim) => void) | null = null;
@@ -106,7 +123,9 @@ export class EventSourceShim extends EventTargetShim {
   _decoder = new TextDecoderShim();
   constructor(url: string | URLShim) {
     super();
-    this.url = absolute(url);
+    const parsed = new URLShim(String(url), pageUrl);
+    this.url = parsed.href;
+    this._origin = parsed.origin;
     this._connect();
   }
   _connect() {
@@ -156,7 +175,7 @@ export class EventSourceShim extends EventTargetShim {
     if (line === '') {
       if (this._data.length) {
         const type = this._type || 'message';
-        this.dispatchEvent(new MessageEventShim(type, { data: this._data.join('\n'), origin: new URLShim(this.url).origin, lastEventId: this._lastId }));
+        this.dispatchEvent(new MessageEventShim(type, { data: this._data.join('\n'), origin: this._origin, lastEventId: this._lastId }));
       }
       this._data = []; this._type = '';
       return;

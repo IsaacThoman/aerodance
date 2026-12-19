@@ -1,4 +1,4 @@
-import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { RefObject } from 'react';
 import { useLoader, useThree, useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
@@ -136,26 +136,31 @@ function PlayerTracking({ rig }: { rig: Rig }) {
   return null;
 }
 
+// One shared 1x1 black CubeUV texture so plain materials ignore scene.environment without PMREM baking.
+let noReflectionsCache: { readonly envMap: THREE.DataTexture; readonly envMapIntensity: 0 } | null = null;
+
 /**
  * Material settings that keep the hands' aqua environment (scene.environment) off the room and
- * table: an empty environment of their own, at no strength.
+ * table: a shared 1x1 black CubeUV map at zero intensity (no PMREM baking).
  */
 function useNoReflections() {
-  const gl = useThree((s) => s.gl);
-  const none = useMemo(() => {
-    const pmrem = new THREE.PMREMGenerator(gl);
-    const target = pmrem.fromScene(new THREE.Scene());
-    pmrem.dispose();
-    return target;
-  }, [gl]);
-  useEffect(() => () => none.dispose(), [none]);
-  return useMemo(() => ({ envMap: none.texture, envMapIntensity: 0 }), [none]);
+  if (!noReflectionsCache) {
+    const tex = new THREE.DataTexture(new Uint8Array(4), 1, 1);
+    tex.mapping = THREE.CubeUVReflectionMapping;
+    tex.magFilter = THREE.LinearFilter;
+    tex.minFilter = THREE.LinearFilter;
+    tex.generateMipmaps = false;
+    tex.needsUpdate = true;
+    noReflectionsCache = { envMap: tex, envMapIntensity: 0 };
+  }
+  return noReflectionsCache;
 }
 
 function Room() {
   const plain = useNoReflections();
   const wall = useMemo(() => new THREE.MeshStandardMaterial({ color: '#eef1f5', roughness: 0.9, ...plain }), [plain]);
   const floor = useMemo(() => new THREE.MeshStandardMaterial({ color: '#d6dce5', roughness: 0.75, ...plain }), [plain]);
+  useEffect(() => () => { wall.dispose(); floor.dispose(); }, [wall, floor]);
   // The room's walls (ball.ts ROOM), round the table: deep enough behind its far end for the robot.
   const W = ROOM.halfWidth * 2, H = ROOM.height, near = TABLE_Z + ROOM.near, far = TABLE_Z + ROOM.far, D = near - far, mid = (near + far) / 2;
   return (
@@ -378,25 +383,73 @@ function PlayBall({ ctx, round, hud, scene, robot }: { ctx: MinigameContext; rou
   const { rigs, play, two } = round;
   const plain = useNoReflections();
   const look = BALL_LOOK[scene];
-  const parts = useMemo(() => ({
-    ball: new THREE.MeshStandardMaterial({ color: look.ball, emissive: look.ball, emissiveIntensity: look.glow, roughness: 0.35, ...plain }),
-    shape: new THREE.SphereGeometry(BALL_R, 20, 14),
-    trail: Array.from({ length: TRAIL }, (_, i) => new THREE.MeshBasicMaterial({ color: look.trail, transparent: true, depthWrite: false, opacity: 0.45 * (1 - i / TRAIL) })),
-    ring: new THREE.RingGeometry(0.82, 1, 48).rotateX(-Math.PI / 2),
-    ripples: Array.from({ length: RIPPLE.count }, () => new THREE.MeshBasicMaterial({ color: new THREE.Color(look.trail).multiplyScalar(1.6), transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide })),
-    // The waiting ball's halo: a ring facing its server, breathing.
-    halo: new THREE.MeshBasicMaterial({ color: new THREE.Color(look.trail).multiplyScalar(1.6), transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide }),
-    haloShape: new THREE.RingGeometry(0.8, 1, 48),
-  }), [plain, look]);
+  const parts = useMemo(() => {
+    const shape = new THREE.SphereGeometry(BALL_R, 20, 14);
+    const trailGeo = shape.clone();
+    const alphas = new Float32Array(TRAIL);
+    for (let i = 0; i < TRAIL; i++) alphas[i] = 0.45 * (1 - i / TRAIL);
+    trailGeo.setAttribute('aAlpha', new THREE.InstancedBufferAttribute(alphas, 1));
+    const trailMat = new THREE.ShaderMaterial({
+      uniforms: { ...THREE.UniformsUtils.clone(THREE.UniformsLib.fog), uColor: { value: new THREE.Color(look.trail) } },
+      vertexShader: /* glsl */ `
+        attribute float aAlpha;
+        varying float vAlpha;
+        #include <fog_pars_vertex>
+        void main() {
+          vAlpha = aAlpha;
+          vec4 mvPosition = modelViewMatrix * instanceMatrix * vec4(position, 1.0);
+          gl_Position = projectionMatrix * mvPosition;
+          #include <fog_vertex>
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform vec3 uColor;
+        varying float vAlpha;
+        #include <fog_pars_fragment>
+        void main() {
+          gl_FragColor = vec4(uColor, vAlpha);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+          #include <fog_fragment>
+        }
+      `,
+      transparent: true,
+      depthWrite: false,
+      fog: true,
+    });
+    return {
+      ball: new THREE.MeshStandardMaterial({ color: look.ball, emissive: look.ball, emissiveIntensity: look.glow, roughness: 0.35, ...plain }),
+      shape,
+      trailGeo,
+      trailMat,
+      ring: new THREE.RingGeometry(0.82, 1, 48).rotateX(-Math.PI / 2),
+      ripples: Array.from({ length: RIPPLE.count }, () => new THREE.MeshBasicMaterial({ color: new THREE.Color(look.trail).multiplyScalar(1.6), transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide })),
+      // The waiting ball's halo: a ring facing its server, breathing.
+      halo: new THREE.MeshBasicMaterial({ color: new THREE.Color(look.trail).multiplyScalar(1.6), transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide }),
+      haloShape: new THREE.RingGeometry(0.8, 1, 48),
+    };
+  }, [plain, look]);
   useEffect(() => () => {
-    parts.ball.dispose(); parts.shape.dispose(); parts.ring.dispose(); parts.halo.dispose(); parts.haloShape.dispose();
-    for (const m of [...parts.trail, ...parts.ripples]) m.dispose();
+    parts.ball.dispose(); parts.shape.dispose(); parts.trailGeo.dispose(); parts.trailMat.dispose();
+    parts.ring.dispose(); parts.halo.dispose(); parts.haloShape.dispose();
+    for (const m of parts.ripples) m.dispose();
   }, [parts]);
   const ballMesh = useRef<THREE.Mesh>(null);
   const haloMesh = useRef<THREE.Mesh>(null);
-  const trailGroup = useRef<THREE.Group>(null);
+  const trailMesh = useRef<THREE.InstancedMesh>(null);
   const rippleGroup = useRef<THREE.Group>(null);
-  const st = useMemo(() => ({ drawnOff: { x: 0, y: 0, z: 0 } as V3, trail: [] as THREE.Vector3[], real: 0 }), []);
+  useLayoutEffect(() => {
+    if (trailMesh.current) trailMesh.current.count = 0;
+  }, [parts]);
+  const st = useMemo(() => ({
+    drawnOff: { x: 0, y: 0, z: 0 } as V3,
+    trail: Array.from({ length: TRAIL }, () => new THREE.Vector3()),
+    trailHead: 0,
+    trailLen: 0,
+    at: new THREE.Vector3(),
+    trailMatrix: new THREE.Matrix4(),
+    real: 0,
+  }), []);
   // The robot holds the ball from the start (the countdown too).
   useMemo(() => { if (robot) aimRobot(robot, round.arm); }, [robot, round]);
   // Development: the round (its ball, players and settings) and the camera (a split screen's
@@ -416,37 +469,58 @@ function PlayBall({ ctx, round, hud, scene, robot }: { ctx: MinigameContext; rou
     for (const e of round.events) playBallSound(e, two ? (e.at.z >= 0 ? -0.6 : 0.6) : e.at.x / TABLE.halfWidth * 0.7);
     const b = round.ball;
     // A hit judged in the past moved the ball: drawn from where it was, easing onto where it is.
-    if (round.drawnOff.x || round.drawnOff.y || round.drawnOff.z) { st.drawnOff = round.drawnOff; round.drawnOff = { x: 0, y: 0, z: 0 }; }
-    const ease = Math.exp(-CATCH_UP * dt);
-    st.drawnOff = round.flying ? { x: st.drawnOff.x * ease, y: st.drawnOff.y * ease, z: st.drawnOff.z * ease } : { x: 0, y: 0, z: 0 };
-    const at = new THREE.Vector3(b.pos.x + st.drawnOff.x, b.pos.y + st.drawnOff.y, b.pos.z + st.drawnOff.z + TABLE_Z);
+    if (round.drawnOff.x || round.drawnOff.y || round.drawnOff.z) {
+      st.drawnOff.x = round.drawnOff.x; st.drawnOff.y = round.drawnOff.y; st.drawnOff.z = round.drawnOff.z;
+      round.drawnOff.x = 0; round.drawnOff.y = 0; round.drawnOff.z = 0;
+    }
+    if (round.flying) {
+      const ease = Math.exp(-CATCH_UP * dt);
+      st.drawnOff.x *= ease; st.drawnOff.y *= ease; st.drawnOff.z *= ease;
+    } else {
+      st.drawnOff.x = 0; st.drawnOff.y = 0; st.drawnOff.z = 0;
+    }
+    st.at.set(b.pos.x + st.drawnOff.x, b.pos.y + st.drawnOff.y, b.pos.z + st.drawnOff.z + TABLE_Z);
     // Waiting to be served (with two), it pops into place, and a halo breathes round it once it can be.
     // (Not while the round's clock is stopped, in the countdown or a pause: it's simply there.)
     const waited = two && round.holding() ? (playing ? (round.time - round.heldSince) / play.timeScale : WAIT.pop) : null;
     const mesh = ballMesh.current, halo = haloMesh.current;
     if (mesh) {
-      mesh.position.copy(at);
+      mesh.position.copy(st.at);
       mesh.scale.setScalar(waited === null ? 1 : easeOut(Math.min(1, waited / WAIT.pop)));
     }
     if (halo) {
       halo.visible = waited !== null && round.armed();
       if (halo.visible) {
         st.real += delta;
-        halo.position.copy(at);
+        halo.position.copy(st.at);
         halo.rotation.y = round.server() === 0 ? 0 : Math.PI;
         const breath = 0.5 + 0.5 * Math.sin(st.real * WAIT.rate);
         halo.scale.setScalar(WAIT.from + (WAIT.to - WAIT.from) * breath);
         parts.halo.opacity = 0.75 - 0.4 * breath;
       }
     }
-    // Its trail (newest first) while it flies.
-    if (!round.flying) st.trail.length = 0;
-    else if (dt > 0) { st.trail.unshift(at); st.trail.length = Math.min(st.trail.length, TRAIL); }
-    trailGroup.current?.children.forEach((child, i) => {
-      const p = st.trail[i + 1];
-      child.visible = !!p;
-      if (p) { child.position.copy(p); child.scale.setScalar(1 - (i / TRAIL) * 0.6); }
-    });
+    // Its trail (newest first in a ring buffer) while it flies, drawn as a single instanced mesh.
+    if (!round.flying) {
+      st.trailLen = 0;
+    } else if (dt > 0) {
+      st.trailHead = (st.trailHead + 1) % TRAIL;
+      st.trail[st.trailHead].copy(st.at);
+      if (st.trailLen < TRAIL) st.trailLen++;
+    }
+    const tm = trailMesh.current;
+    if (tm) {
+      const active = st.trailLen > 1 ? st.trailLen - 1 : 0;
+      tm.count = active;
+      if (active > 0) {
+        for (let i = 0; i < active; i++) {
+          const p = st.trail[(st.trailHead - 1 - i + TRAIL) % TRAIL];
+          const s = 1 - (i / TRAIL) * 0.6;
+          st.trailMatrix.makeScale(s, s, s).setPosition(p);
+          tm.setMatrixAt(i, st.trailMatrix);
+        }
+        tm.instanceMatrix.needsUpdate = true;
+      }
+    }
     // The bounces' rings, spreading and fading.
     rippleGroup.current?.children.forEach((child, i) => {
       const r = round.bounces[i], u = r ? (round.time - r.t) / RIPPLE.life : 1;
@@ -469,9 +543,7 @@ function PlayBall({ ctx, round, hud, scene, robot }: { ctx: MinigameContext; rou
     <>
       <mesh ref={ballMesh} geometry={parts.shape} material={parts.ball} castShadow />
       <mesh ref={haloMesh} geometry={parts.haloShape} material={parts.halo} visible={false} />
-      <group ref={trailGroup}>
-        {parts.trail.map((m, i) => <mesh key={i} geometry={parts.shape} material={m} visible={false} />)}
-      </group>
+      <instancedMesh ref={trailMesh} args={[parts.trailGeo, parts.trailMat, TRAIL]} frustumCulled={false} />
       <group ref={rippleGroup}>
         {parts.ripples.map((m, i) => <mesh key={i} geometry={parts.ring} material={m} visible={false} />)}
       </group>
@@ -491,6 +563,14 @@ function TableTennisHud({ ctx, round, hud }: { ctx: MinigameContext; round: Roun
   useMinigameOverlay({
     // From the countdown on: not over the how-to card.
     phases: HUD_PHASES,
+    key: () => {
+      const tracking = ctx.handTracking();
+      const p0 = round.passes[0];
+      const p1 = two ? round.passes[1] : null;
+      const r0 = rigs[0];
+      const r1 = two ? rigs[1] : null;
+      return `${hud.rally}|${hud.best}|${hud.returns}|${hud.flying}|${hud.holding}|${hud.server}|${play.assist}|${play.botLevel}|${play.botAlways}|${DEV ? `${play.timeScale}|${play.forgiving}|${lagWords(r0, play, two)}|${r0.autoplay}|${r1?.autoplay ?? false}` : ''}|${r0.free}|${r0.flat}|${shiftWords(r0.shift)}|${r1 ? `${r1.flat}|${shiftWords(r1.shift)}` : ''}|${p0 ? describePass(p0) : ''}|${p1 ? describePass(p1) : ''}|${tracking ?? ''}`;
+    },
     draw: (g, ui) => {
       const tracking = ctx.handTracking();
       const score = `Rally ${hud.rally}   ·   Best ${hud.best}${two ? '' : `   ·   Returns ${hud.returns}`}`;

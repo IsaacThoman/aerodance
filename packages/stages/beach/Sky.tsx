@@ -1,4 +1,4 @@
-import { useRef } from 'react';
+import { useMemo, useRef } from 'react';
 import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
 import { ASPECT, beat, useDisposable } from '../shared/hooks.ts';
@@ -96,7 +96,7 @@ export interface SunsetCloudsProps {
  * near the sun catch a bright silver lining.
  */
 export function SunsetClouds({ count = 16, center = [0, 160, -1100], area = [2600, 500], heightJitter = 50, size = [140, 320], speed = 3, seed = 3, opacity = 1, renderOrder = -500 }: SunsetCloudsProps) {
-  const texture = useDisposable(() => makeCloudAtlas(seed), [seed]);
+  const texture = useMemo(() => makeCloudAtlas(seed), [seed]);
   const geometry = useDisposable(() => {
     const rand = makeRandom(seed * 13 + 1);
     const plane = new THREE.PlaneGeometry(1, 1);

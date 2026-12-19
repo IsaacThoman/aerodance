@@ -38,10 +38,11 @@ export function buildBalloons(ctx: AeroContext, path: FlightPath) {
   // One instanced mesh per envelope pattern, one for the baskets and one for the burner flames;
   // the ropes of every balloon in one set of lines, moved here each frame.
   const at = (x: number, y: number, z: number) => new THREE.Matrix4().makeTranslation(x, y, z);
+  const allIndices = BAL.map((_, i) => i);
   const parts = [
-    ...mats.map((m, scheme) => ({ geo: env as THREE.BufferGeometry, mat: m as THREE.Material, local: at(0, 0, 0), of: BAL.filter((b) => b.scheme === scheme) })),
-    { geo: new THREE.BoxGeometry(3, 2.4, 3), mat: basket, local: at(0, -6.5, 0), of: BAL },
-    { geo: new THREE.SphereGeometry(0.6, 8, 6), mat: flame, local: at(0, -3.6, 0), of: BAL },
+    ...mats.map((m, scheme) => ({ geo: env as THREE.BufferGeometry, mat: m as THREE.Material, local: null as THREE.Matrix4 | null, of: allIndices.filter((i) => BAL[i].scheme === scheme) })),
+    { geo: new THREE.BoxGeometry(3, 2.4, 3), mat: basket, local: at(0, -6.5, 0) as THREE.Matrix4 | null, of: allIndices },
+    { geo: new THREE.SphereGeometry(0.6, 8, 6), mat: flame, local: at(0, -3.6, 0) as THREE.Matrix4 | null, of: allIndices },
   ].filter((p) => p.of.length).map((p) => {
     const mesh = new THREE.InstancedMesh(p.geo, p.mat, p.of.length);
     mesh.frustumCulled = false; mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
@@ -55,15 +56,21 @@ export function buildBalloons(ctx: AeroContext, path: FlightPath) {
   const d = new THREE.Object3D(), matrices = BAL.map(() => new THREE.Matrix4()), m = new THREE.Matrix4(), v = new THREE.Vector3();
   return {
     update(t: number, dt: number) {
-      BAL.forEach((b, i) => {
+      for (let i = 0; i < BAL.length; i++) {
+        const b = BAL[i];
         b.turn += dt * 0.02;
         d.position.set(b.x + Math.sin(t * 0.04 + b.ph) * 12, b.y + Math.sin(t * 0.25 + b.ph) * 3, b.z + Math.cos(t * 0.03 + b.ph) * 12);
         d.rotation.set(0, b.turn, 0); d.scale.setScalar(b.scale); d.updateMatrix(); matrices[i].copy(d.matrix);
         for (let k = 0; k < lp.length; k += 3) v.set(lp[k], lp[k + 1], lp[k + 2]).applyMatrix4(d.matrix).toArray(ropePos, i * lp.length + k);
-      });
+      }
       for (const p of parts) {
-        p.of.forEach((b, i) => p.mesh.setMatrixAt(i, m.multiplyMatrices(matrices[BAL.indexOf(b)], p.local)));
-        p.mesh.instanceMatrix.needsUpdate = true;
+        const { mesh, local, of } = p;
+        if (local) {
+          for (let i = 0; i < of.length; i++) mesh.setMatrixAt(i, m.multiplyMatrices(matrices[of[i]], local));
+        } else {
+          for (let i = 0; i < of.length; i++) mesh.setMatrixAt(i, matrices[of[i]]);
+        }
+        mesh.instanceMatrix.needsUpdate = true;
       }
       ropeGeo.attributes.position.needsUpdate = true;
     },

@@ -25,9 +25,7 @@ struct Paint {
     std::vector<CGFloat> comps, locs;
     for (auto &s : sorted) { locs.push_back(std::clamp(s.first, 0.f, 1.f)); comps.insert(comps.end(), s.second.begin(), s.second.end()); }
     if (locs.empty()) { locs = { 0 }; comps = { 0, 0, 0, 0 }; }
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    gradient = CGGradientCreateWithColorComponents(cs, comps.data(), locs.data(), locs.size());
-    CGColorSpaceRelease(cs);
+    gradient = CGGradientCreateWithColorComponents(DeviceRGB(), comps.data(), locs.data(), locs.size());
     return gradient;
   }
 };
@@ -45,6 +43,7 @@ struct CanvasState {
   int font = -1, align = 0, baseline = 0;
   CGFloat letterSpacing = 0;
   bool smoothing = true;
+  bool clipped = false;
   CGAffineTransform m = CGAffineTransformIdentity;
 };
 
@@ -69,13 +68,23 @@ struct CanvasSurface {
     data = nullptr;
   }
   void allocate(int w, int h) {
+    int nw = std::max(0, w), nh = std::max(0, h);
+    if (ctx && data && nw == width && nh == height) {
+      changed();
+      memset(data, 0, stride * (size_t)std::max(1, height));
+      // Unwind any saved gstates plus the current clipped/modified base copy, then re-save clean base.
+      for (size_t i = 0; i <= stack.size(); i++) CGContextRestoreGState(ctx);
+      CGContextSaveGState(ctx);
+      s = CanvasState();
+      stack.clear();
+      if (!CGPathIsEmpty(path)) { CGPathRelease(path); path = CGPathCreateMutable(); }
+      return;
+    }
     release();
-    width = std::max(0, w); height = std::max(0, h);
+    width = nw; height = nh;
     stride = (size_t)std::max(1, width) * 4;
     data = (uint8_t *)calloc(stride * std::max(1, height), 1);
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    ctx = CGBitmapContextCreate(data, std::max(1, width), std::max(1, height), 8, stride, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
-    CGColorSpaceRelease(cs);
+    ctx = CGBitmapContextCreate(data, std::max(1, width), std::max(1, height), 8, stride, DeviceRGB(), (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
     CGContextTranslateCTM(ctx, 0, std::max(1, height));
     CGContextScaleCTM(ctx, 1, -1);
     CGContextSaveGState(ctx);  // the base state, under every canvas save()
@@ -93,13 +102,11 @@ struct CanvasSurface {
 
 CGImageRef DecodedImage::cgImage() {
   if (image || pixels.empty()) return image;
-  CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
   CFDataRef data = CFDataCreate(nullptr, pixels.data(), pixels.size());
   CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
-  image = CGImageCreate(width, height, 8, 32, (size_t)width * 4, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big, provider, nullptr, true, kCGRenderingIntentDefault);
+  image = CGImageCreate(width, height, 8, 32, (size_t)width * 4, DeviceRGB(), (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big, provider, nullptr, true, kCGRenderingIntentDefault);
   CGDataProviderRelease(provider);
   CFRelease(data);
-  CGColorSpaceRelease(cs);
   return image;
 }
 
@@ -125,26 +132,24 @@ bool Canvas2D::bitmap(int canvas, CanvasBitmap *out) {
 }
 
 void Canvas2D::getImageData(int canvas, int x, int y, int w, int h, uint8_t *out) {
-  memset(out, 0, (size_t)w * h * 4);
+  if (w <= 0 || h <= 0) return;
   auto it = surfaces_.find(canvas);
-  if (it == surfaces_.end()) return;
+  if (it == surfaces_.end() || !it->second->data) { memset(out, 0, (size_t)w * h * 4); return; }
   CanvasSurface *c = it->second;
-  for (int r = 0; r < h; r++) {
-    int sy = y + r;
-    if (sy < 0 || sy >= c->height) continue;
-    for (int col = 0; col < w; col++) {
-      int sx = x + col;
-      if (sx < 0 || sx >= c->width) continue;
-      const uint8_t *p = c->data + sy * c->stride + sx * 4;
-      uint8_t *d = out + ((size_t)r * w + col) * 4;
-      uint8_t a = p[3];
-      if (a == 0) { d[0] = d[1] = d[2] = d[3] = 0; continue; }
-      d[0] = (uint8_t)std::min(255, (p[0] * 255 + a / 2) / a);
-      d[1] = (uint8_t)std::min(255, (p[1] * 255 + a / 2) / a);
-      d[2] = (uint8_t)std::min(255, (p[2] * 255 + a / 2) / a);
-      d[3] = a;
-    }
-  }
+  int sx0 = std::max(0, x), sy0 = std::max(0, y);
+  int sx1 = std::min(c->width, x + w), sy1 = std::min(c->height, y + h);
+  int cw = sx1 - sx0, ch = sy1 - sy0;
+  if (cw != w || ch != h) memset(out, 0, (size_t)w * h * 4);
+  if (cw <= 0 || ch <= 0) return;
+  vImage_Buffer src = {
+    c->data + (size_t)sy0 * c->stride + (size_t)sx0 * 4,
+    (vImagePixelCount)ch, (vImagePixelCount)cw, c->stride
+  };
+  vImage_Buffer dst = {
+    out + ((size_t)(sy0 - y) * w + (size_t)(sx0 - x)) * 4,
+    (vImagePixelCount)ch, (vImagePixelCount)cw, (size_t)w * 4
+  };
+  vImageUnpremultiplyData_RGBA8888(&src, &dst, kvImageNoFlags);
 }
 
 namespace {
@@ -155,12 +160,10 @@ void Prepare(CGContextRef ctx, const CanvasState &s) {
   CGContextSetBlendMode(ctx, kBlend[std::clamp(s.composite, 0, 25)]);
   CGContextSetInterpolationQuality(ctx, s.smoothing ? kCGInterpolationDefault : kCGInterpolationNone);
   if (s.shadowColor[3] > 0 && (s.shadowBlur > 0 || s.shadowX != 0 || s.shadowY != 0)) {
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGColorRef color = CGColorCreate(cs, s.shadowColor);
+    CGColorRef color = CGColorCreate(DeviceRGB(), s.shadowColor);
     // Shadow offsets are in the context's base space, where y points up.
     CGContextSetShadowWithColor(ctx, CGSizeMake(s.shadowX, -s.shadowY), s.shadowBlur, color);
     CGColorRelease(color);
-    CGColorSpaceRelease(cs);
   } else {
     CGContextSetShadowWithColor(ctx, CGSizeZero, 0, nullptr);
   }
@@ -366,18 +369,42 @@ void Canvas2D::run(int op, const int32_t *w, int words) {
     }
     case OP_C_CLOSE_PATH: if (!CGPathIsEmpty(path)) CGPathCloseSubpath(path); break;
 
-    case OP_C_FILL: case OP_C_FILL_RECT: {
-      CGPathRef p;
-      CGMutablePathRef rect = nullptr;
-      bool evenOdd = false;
-      if (op == OP_C_FILL_RECT) {
-        rect = CGPathCreateMutable();
-        CGPathAddRect(rect, m, CGRectMake(FL(1), FL(2), FL(3), FL(4)));
-        p = rect;
+    case OP_C_FILL_RECT: {
+      CGRect r = CGRectMake(FL(1), FL(2), FL(3), FL(4));
+      bool identity = CGAffineTransformIsIdentity(s.m);
+      c->changed();
+      CGContextSaveGState(ctx);
+      Prepare(ctx, s);
+      Paint *paint = s.fillPaint.get();
+      if (!paint) {
+        if (!identity) CGContextConcatCTM(ctx, s.m);
+        CGContextSetRGBFillColor(ctx, s.fill[0], s.fill[1], s.fill[2], s.fill[3]);
+        CGContextFillRect(ctx, r);
       } else {
-        evenOdd = w[1] == 1;
-        p = w[2] ? c->scratch : c->path;
+        bool layer = HasShadow(s);
+        if (layer) BeginShadowLayer(ctx, s, identity ? CGRectStandardize(r) : CGRectApplyAffineTransform(CGRectStandardize(r), s.m), 1);
+        CGContextSaveGState(ctx);
+        if (!identity) CGContextConcatCTM(ctx, s.m);
+        CGContextClipToRect(ctx, r);
+        if (paint->kind == 4) {
+          CGImageRef img = nullptr;
+          if (paint->sourceKind == 3) { auto it = surfaces_.find(paint->sourceId); if (it != surfaces_.end()) img = it->second->image(); }
+          else if (auto d = gPayloads.image(paint->sourceId)) img = d->cgImage();
+          if (img) {
+            CGContextTranslateCTM(ctx, 0, CGImageGetHeight(img));
+            CGContextScaleCTM(ctx, 1, -1);
+            CGContextDrawTiledImage(ctx, CGRectMake(0, 0, CGImageGetWidth(img), CGImageGetHeight(img)), img);
+          }
+        } else DrawGradient(ctx, paint);
+        CGContextRestoreGState(ctx);
+        if (layer) CGContextEndTransparencyLayer(ctx);
       }
+      CGContextRestoreGState(ctx);
+      break;
+    }
+    case OP_C_FILL: {
+      bool evenOdd = w[1] == 1;
+      CGPathRef p = w[2] ? c->scratch : c->path;
       c->changed();
       CGContextSaveGState(ctx);
       Prepare(ctx, s);
@@ -407,24 +434,51 @@ void Canvas2D::run(int op, const int32_t *w, int words) {
         if (layer) CGContextEndTransparencyLayer(ctx);
       }
       CGContextRestoreGState(ctx);
-      if (rect) CGPathRelease(rect);
       break;
     }
-    case OP_C_STROKE: case OP_C_STROKE_RECT: {
-      CGMutablePathRef owned = nullptr;
-      CGPathRef p;
-      if (op == OP_C_STROKE_RECT) {
-        owned = CGPathCreateMutable();
-        CGPathAddRect(owned, m, CGRectMake(FL(1), FL(2), FL(3), FL(4)));
-        p = owned;
-      } else p = w[1] ? c->scratch : c->path;
-      CGAffineTransform inv = CGAffineTransformInvert(s.m);
-      CGPathRef user = CGPathCreateCopyByTransformingPath(p, &inv);
-      if (!user) { if (owned) CGPathRelease(owned); break; }
+    case OP_C_STROKE_RECT: {
+      CGRect r = CGRectMake(FL(1), FL(2), FL(3), FL(4));
+      bool identity = CGAffineTransformIsIdentity(s.m);
       c->changed();
       CGContextSaveGState(ctx);
       Prepare(ctx, s);
-      CGContextConcatCTM(ctx, s.m);
+      if (!identity) CGContextConcatCTM(ctx, s.m);
+      CGContextSetLineWidth(ctx, s.lineWidth);
+      CGContextSetLineCap(ctx, (CGLineCap)s.cap);
+      CGContextSetLineJoin(ctx, (CGLineJoin)s.join);
+      CGContextSetMiterLimit(ctx, s.miter);
+      CGContextSetLineDash(ctx, s.dashOffset, s.dash.empty() ? nullptr : s.dash.data(), s.dash.size());
+      Paint *paint = s.strokePaint.get();
+      if (!paint) {
+        CGContextSetRGBStrokeColor(ctx, s.stroke[0], s.stroke[1], s.stroke[2], s.stroke[3]);
+        CGContextStrokeRect(ctx, r);
+      } else {
+        bool layer = HasShadow(s);
+        if (layer) BeginShadowLayer(ctx, s, CGRectInset(CGRectStandardize(r), -s.lineWidth, -s.lineWidth), identity ? 1 : Scale(s.m));
+        CGContextAddRect(ctx, r);
+        CGContextReplacePathWithStrokedPath(ctx);
+        CGContextClip(ctx);
+        if (paint->kind != 4) DrawGradient(ctx, paint);
+        if (layer) CGContextEndTransparencyLayer(ctx);
+      }
+      CGContextRestoreGState(ctx);
+      break;
+    }
+    case OP_C_STROKE: {
+      CGPathRef p = w[1] ? c->scratch : c->path;
+      bool identity = CGAffineTransformIsIdentity(s.m);
+      CGPathRef ownedUser = nullptr;
+      CGPathRef user = p;
+      if (!identity) {
+        CGAffineTransform inv = CGAffineTransformInvert(s.m);
+        ownedUser = CGPathCreateCopyByTransformingPath(p, &inv);
+        if (!ownedUser) break;
+        user = ownedUser;
+      }
+      c->changed();
+      CGContextSaveGState(ctx);
+      Prepare(ctx, s);
+      if (!identity) CGContextConcatCTM(ctx, s.m);
       CGContextSetLineWidth(ctx, s.lineWidth);
       CGContextSetLineCap(ctx, (CGLineCap)s.cap);
       CGContextSetLineJoin(ctx, (CGLineJoin)s.join);
@@ -437,18 +491,18 @@ void Canvas2D::run(int op, const int32_t *w, int words) {
         CGContextStrokePath(ctx);
       } else {
         bool layer = HasShadow(s);
-        if (layer) BeginShadowLayer(ctx, s, CGRectInset(CGPathGetBoundingBox(user), -s.lineWidth, -s.lineWidth), Scale(s.m));
+        if (layer) BeginShadowLayer(ctx, s, CGRectInset(CGPathGetBoundingBox(user), -s.lineWidth, -s.lineWidth), identity ? 1 : Scale(s.m));
         CGContextReplacePathWithStrokedPath(ctx);
         CGContextClip(ctx);
         if (paint->kind != 4) DrawGradient(ctx, paint);
         if (layer) CGContextEndTransparencyLayer(ctx);
       }
       CGContextRestoreGState(ctx);
-      CGPathRelease(user);
-      if (owned) CGPathRelease(owned);
+      if (ownedUser) CGPathRelease(ownedUser);
       break;
     }
     case OP_C_CLIP: {
+      s.clipped = true;
       CGContextAddPath(ctx, w[2] ? c->scratch : c->path);
       if (w[1] == 1) CGContextEOClip(ctx); else CGContextClip(ctx);
       break;
@@ -471,17 +525,21 @@ void Canvas2D::run(int op, const int32_t *w, int words) {
       if (s.letterSpacing != 0) attrs[(id)kCTKernAttributeName] = @(s.letterSpacing);
       NSAttributedString *as = [[NSAttributedString alloc] initWithString:text attributes:attrs];
       CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)as);
-      CGFloat ascent = CTFontGetAscent(font), descent = CTFontGetDescent(font);
-      CGFloat width = CTLineGetTypographicBounds(line, nullptr, nullptr, nullptr);
       CGFloat x = FL(2), y = FL(3), maxWidth = FL(4);
-      CGFloat sx = maxWidth >= 0 && width > maxWidth && width > 0 ? maxWidth / width : 1;
-      CGFloat dx = 0, dy = 0;
-      switch (s.align) { case 1: case 3: dx = -width * sx; break; case 4: dx = -width * sx / 2; break; }  // end/right, center
-      switch (s.baseline) {
-        case 1: dy = ascent; break;                       // top
-        case 2: dy = ascent * 0.8; break;                 // hanging
-        case 3: dy = (ascent - descent) / 2; break;       // middle
-        case 4: case 5: dy = -descent; break;             // ideographic, bottom
+      CGFloat sx = 1, dx = 0, dy = 0;
+      if (maxWidth >= 0 || (s.align != 0 && s.align != 2)) {
+        CGFloat width = CTLineGetTypographicBounds(line, nullptr, nullptr, nullptr);
+        if (maxWidth >= 0 && width > maxWidth && width > 0) sx = maxWidth / width;
+        switch (s.align) { case 1: case 3: dx = -width * sx; break; case 4: dx = -width * sx / 2; break; }  // end/right, center
+      }
+      if (s.baseline != 0) {
+        CGFloat ascent = CTFontGetAscent(font), descent = CTFontGetDescent(font);
+        switch (s.baseline) {
+          case 1: dy = ascent; break;                       // top
+          case 2: dy = ascent * 0.8; break;                 // hanging
+          case 3: dy = (ascent - descent) / 2; break;       // middle
+          case 4: case 5: dy = -descent; break;             // ideographic, bottom
+        }
       }
       c->changed();
       CGContextSaveGState(ctx);
@@ -526,14 +584,25 @@ void Canvas2D::run(int op, const int32_t *w, int words) {
       break;
     }
     case OP_C_DRAW_IMAGE: {
+      CGFloat sx = FL(3), sy = FL(4), sw = FL(5), sh = FL(6), dx = FL(7), dy = FL(8), dw = FL(9), dh = FL(10);
       CGImageRef img = nullptr;
       std::shared_ptr<DecodedImage> keep;
       if (w[1] == 3) {
         auto it = surfaces_.find(w[2]);
-        if (it != surfaces_.end()) img = it->second->image();
+        if (it == surfaces_.end()) break;
+        CanvasSurface *src = it->second;
+        if (src->data && !s.clipped && CGAffineTransformIsIdentity(s.m) && s.alpha == 1 &&
+            s.composite == 9 && !HasShadow(s) &&
+            sx == 0 && sy == 0 && dx == 0 && dy == 0 && sw == dw && sh == dh &&
+            sw == src->width && sh == src->height && sw == c->width && sh == c->height &&
+            c->stride == src->stride) {
+          c->changed();
+          if (src != c && c->height > 0) memcpy(c->data, src->data, c->stride * (size_t)c->height);
+          break;
+        }
+        img = src->image();
       } else if ((keep = gPayloads.image(w[2]))) img = keep->cgImage();
       if (!img) break;
-      CGFloat sx = FL(3), sy = FL(4), sw = FL(5), sh = FL(6), dx = FL(7), dy = FL(8), dw = FL(9), dh = FL(10);
       CGImageRef sub = nullptr;
       if (sx != 0 || sy != 0 || sw != CGImageGetWidth(img) || sh != CGImageGetHeight(img)) {
         sub = CGImageCreateWithImageInRect(img, CGRectMake(sx, sy, sw, sh));
@@ -559,18 +628,21 @@ void Canvas2D::run(int op, const int32_t *w, int words) {
       else if (p[0] == 2) { holder = gPayloads.takeBlock(p[1]); src = holder.data(); }
       if (!src) break;
       c->changed();
-      for (int r = std::max(0, sy); r < std::min(ih, sy + sh); r++) {
-        int ty = dy + r;
-        if (ty < 0 || ty >= c->height) continue;
-        for (int col = std::max(0, sx); col < std::min(iw, sx + sw); col++) {
-          int tx = dx + col;
-          if (tx < 0 || tx >= c->width) continue;
-          const uint8_t *q = src + ((size_t)r * iw + col) * 4;
-          uint8_t *d = c->data + ty * c->stride + tx * 4;
-          unsigned a = q[3];
-          d[0] = (uint8_t)((q[0] * a + 127) / 255); d[1] = (uint8_t)((q[1] * a + 127) / 255); d[2] = (uint8_t)((q[2] * a + 127) / 255); d[3] = (uint8_t)a;
-        }
-      }
+      int r0 = std::max({ 0, sy, -dy });
+      int r1 = std::min({ ih, sy + sh, c->height - dy });
+      int c0 = std::max({ 0, sx, -dx });
+      int c1 = std::min({ iw, sx + sw, c->width - dx });
+      int cw = c1 - c0, ch = r1 - r0;
+      if (cw <= 0 || ch <= 0) break;
+      vImage_Buffer sbuf = {
+        (void *)(src + ((size_t)r0 * iw + (size_t)c0) * 4),
+        (vImagePixelCount)ch, (vImagePixelCount)cw, (size_t)iw * 4
+      };
+      vImage_Buffer dbuf = {
+        c->data + (size_t)(dy + r0) * c->stride + (size_t)(dx + c0) * 4,
+        (vImagePixelCount)ch, (vImagePixelCount)cw, c->stride
+      };
+      vImagePremultiplyData_RGBA8888(&sbuf, &dbuf, kvImageNoFlags);
       break;
     }
     default:

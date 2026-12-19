@@ -1,5 +1,5 @@
 // The webcam capture record WebcamPoseSource emits, and its validation.
-import { MAX_PLAYERS, assertPoses, finite, isArray, isObject, isPlayerCount, oneOf } from './choreography.ts';
+import { MAX_PLAYERS, assertPoses, finite, isArray, isObject, isPlayerCount } from './choreography.ts';
 import type { CaptureInput, Landmark, PlayerCount, Point3, Pose } from './choreography.ts';
 import { poseModel } from './browser/models.ts';
 import type { PoseModelId } from './browser/models.ts';
@@ -37,7 +37,6 @@ export const handsDetail = (hands: readonly HandChoice[]): PoseDetail => (hands.
 export type HandTracking = 'loading' | 'on' | 'dropped' | 'unavailable';
 export const HAND_TRACKING: readonly HandTracking[] = ['loading', 'on', 'dropped', 'unavailable'];
 export type HandSide = 'left' | 'right';
-const HAND_SIDES: readonly HandSide[] = ['left', 'right'];
 /**
  * The hands a detail asks the Hand Landmarker for: a list for each player in their order, the
  * last for any players after it (one list: every player's); none for 'world' or no detail.
@@ -86,24 +85,41 @@ export interface WebcamRecord {
   poses: LivePose[];
 }
 
-const points3 = (value: unknown, count: number) => isArray(value) && value.length === count &&
-  value.every(p => isObject(p) && finite(p.x) && finite(p.y) && finite(p.z));
+const points3 = (value: unknown, count: number) => {
+  if (!isArray(value) || value.length !== count) return false;
+  for (let i = 0; i < count; i++) {
+    const p = value[i];
+    if (!isObject(p) || !finite(p.x) || !finite(p.y) || !finite(p.z)) return false;
+  }
+  return true;
+};
 const unit = (n: unknown) => finite(n) && n >= 0 && n <= 1;
 /** Whether a value is a whole TrackedHand: its side, 21 points of each kind, a score. */
-export const isTrackedHand = (hand: unknown): hand is TrackedHand => isObject(hand) && oneOf(HAND_SIDES, hand.side) && unit(hand.score) &&
-  points3(hand.world, HAND_POINTS) && points3(hand.landmarks, HAND_POINTS) &&
-  (hand.landmarks as Record<string, unknown>[]).every(p => p.confidence === null || unit(p.confidence));
+export const isTrackedHand = (hand: unknown): hand is TrackedHand => {
+  if (!isObject(hand) || (hand.side !== 'left' && hand.side !== 'right') || !unit(hand.score) ||
+      !points3(hand.world, HAND_POINTS) || !points3(hand.landmarks, HAND_POINTS)) return false;
+  const landmarks = hand.landmarks as Record<string, unknown>[];
+  for (let i = 0; i < HAND_POINTS; i++) {
+    const c = landmarks[i].confidence;
+    if (c !== null && !unit(c)) return false;
+  }
+  return true;
+};
 /**
  * Validates live poses: a song's poses (assertPoses, up to maxPlayers), and the world landmarks
  * and hands of any that have them. A pose without them is as valid as ever.
  */
 export function assertLivePoses(poses: unknown, maxPlayers = MAX_PLAYERS): asserts poses is LivePose[] {
   assertPoses(poses, maxPlayers);
-  for (const pose of poses as (Pose & Record<string, unknown>)[]) {
+  for (let i = 0; i < poses.length; i++) {
+    const pose = poses[i] as Pose & Record<string, unknown>;
     if (pose.world !== undefined && !points3(pose.world, 33)) throw Error('World landmarks need all 33 points');
     const { hands } = pose;
-    if (hands !== undefined && (!isArray(hands) || hands.length > 2 || !hands.every(isTrackedHand) ||
-        new Set(hands.map(hand => (hand as TrackedHand).side)).size !== hands.length)) throw Error('Invalid tracked hands');
+    if (hands !== undefined) {
+      if (!isArray(hands) || hands.length > 2) throw Error('Invalid tracked hands');
+      for (let h = 0; h < hands.length; h++) if (!isTrackedHand(hands[h])) throw Error('Invalid tracked hands');
+      if (hands.length === 2 && (hands[0] as TrackedHand).side === (hands[1] as TrackedHand).side) throw Error('Invalid tracked hands');
+    }
   }
 }
 
@@ -118,13 +134,14 @@ export function assertWebcamRecord(record: unknown): asserts record is WebcamRec
       !atLeast(record.seq, 1) || !isPlayerCount(record.playerCount) ||
       !isObject(input) || !atLeast(input.width, 1) || !atLeast(input.height, 1) || input.mirrored !== false ||
       !time(frameBrowserTimeMs) || !time(resultBrowserTimeMs) || !time(mediaTimeMs) ||
-      resultBrowserTimeMs < frameBrowserTimeMs || !oneOf(WEBCAM_TIMING_METHODS, record.timingMethod)) {
+      resultBrowserTimeMs < frameBrowserTimeMs ||
+      (record.timingMethod !== 'browser-frame-observation' && record.timingMethod !== 'remote-clock-sync')) {
     throw invalid();
   }
   poseModel(record.modelId);
   const { poses, playerCount } = record;
   assertLivePoses(poses, MAX_PLAYERS);
-  if (poses.some(pose => pose.playerId >= playerCount)) throw Error('Invalid webcam player ID');
+  for (let i = 0; i < poses.length; i++) if (poses[i].playerId >= playerCount) throw Error('Invalid webcam player ID');
 }
 export function validateWebcamRecord(record: unknown): WebcamRecord {
   assertWebcamRecord(record);

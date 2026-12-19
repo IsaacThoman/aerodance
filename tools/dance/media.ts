@@ -106,10 +106,15 @@ export async function decodeFrames(video: string, { startMs, endMs, fps, width, 
   return new Promise((resolve, reject) => {
     const child = spawn(FFMPEG, ['-v', 'error', '-ss', (startMs / 1000).toFixed(4), '-i', video, '-t', ((endMs - startMs) / 1000).toFixed(4),
       '-vf', `fps=${fps},scale=${width}:${height}`, '-f', 'rawvideo', '-pix_fmt', 'rgba', 'pipe:1'], { stdio: ['ignore', 'pipe', 'pipe'] });
-    let pending = Buffer.alloc(0), index = 0, err = '', chain = Promise.resolve();
+    const chunks: Buffer[] = [];
+    let pendingBytes = 0, index = 0, err = '', chain = Promise.resolve();
     child.stderr.on('data', (d: Buffer) => { err = (err + d.toString()).slice(-4000); });
     child.stdout.on('data', (d: Buffer) => {
-      pending = Buffer.concat([pending, d]);
+      chunks.push(d);
+      pendingBytes += d.length;
+      if (pendingBytes < size) return;
+      let pending = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, pendingBytes);
+      chunks.length = 0;
       while (pending.length >= size) {
         const frame = pending.subarray(0, size), i = index++;
         pending = pending.subarray(size);
@@ -117,6 +122,8 @@ export async function decodeFrames(video: string, { startMs, endMs, fps, width, 
         child.stdout.pause();
         chain = chain.then(() => onFrame(i, copy)).finally(() => child.stdout.resume());
       }
+      if (pending.length) chunks.push(pending);
+      pendingBytes = pending.length;
     });
     child.on('error', reject);
     child.on('close', code => chain.then(() => code === 0 ? resolve(index) : reject(Error(`ffmpeg failed: ${err.trim()}`)), reject));

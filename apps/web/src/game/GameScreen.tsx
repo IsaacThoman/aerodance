@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useThree } from '@react-three/fiber';
 import {
   FONT, drawCaps, drawDancer, drawDarkGlassPanel, drawGlassButton, drawHeader, drawHeadline as headline, drawProgress, drawShadowText,
@@ -6,7 +6,7 @@ import {
 } from '../ui/draw.ts';
 import type { Face, Rect } from '../ui/draw.ts';
 import useCanvasUI from '../ui/useCanvasUI.ts';
-import useGlassBlur, { buttonPane, panelPane } from '../ui/useGlassBlur.ts';
+import useGlassBlur, { EMPTY_GLASS_FRAME, buttonPane, panelPane } from '../ui/useGlassBlur.ts';
 import { CameraSetup, cameraWidgets } from '../connect/cameraSetup.ts';
 import type { CameraWidget } from '../connect/cameraSetup.ts';
 import { COUNTDOWN_MS, READY_HOLD_MS } from './GameSession.ts';
@@ -72,6 +72,21 @@ const usesCamera = (session: GameSession) => !!session.source && session.source.
 const SONG_PHASES: readonly GamePhase[] = ['countdown', 'playing', 'paused', 'finishing'];
 // The pause screen's veil over the song.
 const VEIL = 0.35;
+const MIRROR_BY_WIDTH: Record<number, ReturnType<typeof gameLayout>['GAME_MIRROR']> = {
+  1600: gameLayout(1600).GAME_MIRROR,
+  1200: gameLayout(1200).GAME_MIRROR,
+};
+const GAME_DATA_KEYS = [
+  'gamePhase', 'gameReady', 'gameCountdown', 'gameTimeMs', 'gameScores',
+  'gameCalibrationProgress', 'gameCalibrationPlayers', 'gameCalibrationPreview', 'gameCalibrationVideo',
+  'gameCameraStatus', 'gameCameraModel', 'gameCameraMessage', 'gameCameraInterrupted', 'gamePairing',
+] as const;
+
+function syncDataset(dataset: DOMStringMap, cache: Record<string, string>, key: string, value: string) {
+  if (cache[key] === value) return;
+  cache[key] = value;
+  dataset[key] = value;
+}
 
 // Without a camera (tracking false) there is nothing to say about tracking. A player sharing
 // a dancer someone before them follows (lead) is shown that dancer's colour beside their name:
@@ -130,10 +145,27 @@ function drawMirror(g: CanvasRenderingContext2D, { x, y, w, h }: Rect) {
 export default function GameScreen({ visible = false, session, camera: source, onQuit, onRetry }: GameScreenProps) {
   const gl = useThree((state) => state.gl);
   const size = useThree((state) => state.size);
-  const { GAME_CALIBRATION_CAMERA, GAME_CALIBRATION_CARD, GAME_CALIBRATION_PREVIEW, GAME_MIRROR, GAME_PAUSE, GAME_PAUSE_PANEL, GAME_QUIT, GAME_READY_BACK, GAME_READY_START, GAME_RESTART, GAME_RESUME } = gameLayout(displayDesign(size.width, size.height).w);
+  const designW = displayDesign(size.width, size.height).w;
+  const { GAME_CALIBRATION_CAMERA, GAME_CALIBRATION_CARD, GAME_CALIBRATION_PREVIEW, GAME_MIRROR, GAME_PAUSE, GAME_PAUSE_PANEL, GAME_QUIT, GAME_READY_BACK, GAME_READY_START, GAME_RESTART, GAME_RESUME } = useMemo(() => gameLayout(designW), [designW]);
   const props = useRef({ visible, session, source, onQuit, onRetry });
   props.current = { visible, session, source, onQuit, onRetry };
-  const st = useRef<{ alpha: number; popups: Popup[]; reported: string; session?: GameSession | null; screen?: string }>({ alpha: 0, popups: [], reported: '' }).current;
+  const st = useRef<{
+    alpha: number;
+    popups: Popup[];
+    reported: Record<string, string>;
+    drawn: string;
+    lastSnapshot: unknown;
+    mirrorView: MirrorView;
+    session?: GameSession | null;
+    screen?: string;
+  }>({
+    alpha: 0,
+    popups: [],
+    reported: {},
+    drawn: '',
+    lastSnapshot: null,
+    mirrorView: { rect: MIRROR_BY_WIDTH[1600], w: 1600, h: 900, dim: 0, alpha: 0 },
+  }).current;
   // The calibration screen's camera controls (the source's view is always current).
   const [camera] = useState(() => new CameraSetup(() => ({ source: props.current.source, connection: props.current.source.view })));
   // The mirror this frame, for MirrorDancers (null hides it).
@@ -197,51 +229,116 @@ export default function GameScreen({ visible = false, session, camera: source, o
       e.preventDefault();
       s.invalidate();
     },
-    update: (dt, s) => {
+    update: (_dt, s) => {
       const p = props.current;
       st.alpha = s.ease(st.alpha, p.visible ? 1 : 0, p.visible ? 4 : 8);
       const session = p.session;
       // Every screen (and song) starts without a keyboard cursor: one left on the calibration
       // preview mustn't land on Restart when the song pauses. Calibrating and ready share the
       // calibration screen, and flip back and forth while players step in and out.
-      const screen = calibrating() ? 'calibration' : session?.phase;
+      const isCalibrating = calibrating();
+      const screen = isCalibrating ? 'calibration' : session?.phase;
       if (session !== st.session || screen !== st.screen) {
+        if (session !== st.session) {
+          st.drawn = '';
+          st.lastSnapshot = null;
+        }
         st.session = session;
         st.screen = screen;
         if (s.keyFocus) s.focus(null);
       }
       mirror.current = null;
       if (!p.visible || !session) return;
-      if (calibrating()) camera.update();
+      if (isCalibrating) camera.update();
       session.update(performance.now());
-      if (SONG_PHASES.includes(session.phase) && tracking(session)) {
-        mirror.current = { rect: gameLayout(s.w).GAME_MIRROR, w: s.w, h: s.h, dim: session.phase === 'paused' ? VEIL : 0, alpha: st.alpha };
+      const ph = session.phase;
+      const tracked = tracking(session);
+      if (SONG_PHASES.includes(ph) && tracked) {
+        const mv = st.mirrorView;
+        mv.rect = s.w === designW ? GAME_MIRROR : (MIRROR_BY_WIDTH[s.w] ?? gameLayout(s.w).GAME_MIRROR);
+        mv.w = s.w;
+        mv.h = s.h;
+        mv.dim = ph === 'paused' ? VEIL : 0;
+        mv.alpha = st.alpha;
+        mirror.current = mv;
       }
-      // Animated every frame while a song is on: scores, the countdown, popups, readiness.
-      s.invalidate();
+
       const now = s.time;
-      st.popups = st.popups.filter((j) => now - j.at < POPUP_S);
-      const scores = session.scorer.results().map((r) => r.score);
-      const calibration = calibrating() ? session.calibrationStatus() : null;
+      const hadPopups = st.popups.length > 0;
+      if (hadPopups) {
+        let write = 0;
+        for (let i = 0; i < st.popups.length; i++) {
+          if (now - st.popups[i].at < POPUP_S) st.popups[write++] = st.popups[i];
+        }
+        st.popups.length = write;
+        s.invalidate();
+      }
+
+      const results = session.scorer.results();
+      let scoresStr = '';
+      let scoreComboStr = '';
+      for (let i = 0; i < results.length; i++) {
+        const r = results[i];
+        if (i > 0) { scoresStr += '|'; scoreComboStr += '|'; }
+        scoresStr += r.score;
+        scoreComboStr += `${r.score}:${r.combo}`;
+      }
+      const calibration = isCalibrating ? session.calibrationStatus() : null;
+      const calProgress = calibration ? calibration.progress.toFixed(3) : '';
+      const calPlayers = calibration ? calibration.players.join('|') : '';
       const view = p.source.view;
-      const report = {
-        gamePhase: session.phase,
-        gameReady: String(live()),
-        gameCountdown: session.phase === 'countdown' ? String(Math.ceil(session.countdownMs() / 1000)) : '',
-        gameTimeMs: session.player ? String(Math.round(session.player.timeMs())) : '',
-        gameScores: scores.join('|'),
-        gameCalibrationProgress: calibration ? calibration.progress.toFixed(3) : '',
-        gameCalibrationPlayers: calibration?.players.join('|') ?? '',
-        gameCalibrationPreview: calibration ? String(!!p.source.video || !!view.frame) : '',
-        gameCalibrationVideo: calibration ? String(!!p.source.video) : '',
-        gameCameraStatus: view.status,
-        gameCameraModel: view.model || '',
-        gameCameraMessage: camera.message(),
-        gameCameraInterrupted: String(camera.interrupted()),
-        gamePairing: calibration ? camera.pairing()?.code ?? '' : '',
-      };
-      const json = JSON.stringify(report);
-      if (json !== st.reported) { st.reported = json; Object.assign(gl.domElement.dataset, report); }
+      const camMessage = camera.message();
+      const camInterrupted = camera.interrupted();
+      const pairingCode = calibration ? camera.pairing()?.code ?? '' : '';
+
+      // Only invalidate the 2D HUD canvas when rendered state changes (or animating).
+      let drawKey: string;
+      if (calibration) {
+        if (p.source.video || view.snapshot !== st.lastSnapshot) {
+          st.lastSnapshot = view.snapshot;
+          s.invalidate();
+        }
+        drawKey = `cal~${calProgress}~${calibration.complete}~${calPlayers}~${view.status}~${view.cameraId ?? ''}~${view.cameras?.length ?? 0}~${!!p.source.video}~${!!view.frame}~${camMessage}~${pairingCode}~${camera.awaitingCode()}~${camera.active()}~${camera.failed()}~${camera.none()}~${camera.phone()}`;
+      } else if (ph === 'loading') {
+        drawKey = `loading~${Math.floor(now * 3)}`;
+      } else if (ph === 'error') {
+        drawKey = `error~${session.error}`;
+      } else if (ph === 'ready') {
+        if (session.readySince !== null) s.invalidate();
+        drawKey = `ready~${session.readiness().join('|')}~${session.readySince !== null}`;
+      } else if (ph === 'countdown') {
+        s.invalidate();
+        drawKey = 'countdown';
+      } else if (ph === 'results') {
+        drawKey = 'results';
+      } else {
+        const readinessStr = session.readiness().join('|');
+        const pauseExtra = ph === 'paused'
+          ? `~${session.waitingForAudio && getMixer().ctx.state !== 'running'}~${usesCamera(session) && camInterrupted}~${view.status}~${camMessage}`
+          : '';
+        drawKey = `${ph}~${tracked}~${scoreComboStr}~${readinessStr}${pauseExtra}`;
+      }
+      if (drawKey !== st.drawn) {
+        st.drawn = drawKey;
+        s.invalidate();
+      }
+
+      const { dataset } = gl.domElement;
+      const reported = st.reported;
+      syncDataset(dataset, reported, 'gamePhase', ph);
+      syncDataset(dataset, reported, 'gameReady', String(live()));
+      syncDataset(dataset, reported, 'gameCountdown', ph === 'countdown' ? String(Math.ceil(session.countdownMs() / 1000)) : '');
+      syncDataset(dataset, reported, 'gameTimeMs', session.player ? String(Math.round(session.player.timeMs())) : '');
+      syncDataset(dataset, reported, 'gameScores', scoresStr);
+      syncDataset(dataset, reported, 'gameCalibrationProgress', calProgress);
+      syncDataset(dataset, reported, 'gameCalibrationPlayers', calPlayers);
+      syncDataset(dataset, reported, 'gameCalibrationPreview', calibration ? String(!!p.source.video || !!view.frame) : '');
+      syncDataset(dataset, reported, 'gameCalibrationVideo', calibration ? String(!!p.source.video) : '');
+      syncDataset(dataset, reported, 'gameCameraStatus', view.status);
+      syncDataset(dataset, reported, 'gameCameraModel', view.model || '');
+      syncDataset(dataset, reported, 'gameCameraMessage', camMessage);
+      syncDataset(dataset, reported, 'gameCameraInterrupted', String(camInterrupted));
+      syncDataset(dataset, reported, 'gamePairing', pairingCode);
     },
     opacity: () => st.alpha,
     draw: (g, s) => {
@@ -346,12 +443,12 @@ export default function GameScreen({ visible = false, session, camera: source, o
   // (ui/useGlassBlur.ts), drawn as the screen above draws them.
   useGlassBlur(() => {
     const p = props.current;
+    if (st.alpha < 0.005 || !p.visible || !p.session) return EMPTY_GLASS_FRAME;
     const ph = phase();
-    const panes = !p.visible || !p.session ? []
-      : calibrating() ? [panelPane(GAME_CALIBRATION_CARD, 30)]
-        : ph === 'ready' ? [buttonPane(ui, 'start', GAME_READY_START)]
-          : ph === 'paused' ? [panelPane(GAME_PAUSE_PANEL)] : [];
-    return { panes, alpha: st.alpha };
+    const panes = calibrating() ? [panelPane(GAME_CALIBRATION_CARD, 30)]
+      : ph === 'ready' ? [buttonPane(ui, 'start', GAME_READY_START)]
+        : ph === 'paused' ? [panelPane(GAME_PAUSE_PANEL)] : null;
+    return panes ? { panes, alpha: st.alpha } : EMPTY_GLASS_FRAME;
   });
 
   // Judgements pop up under the players' characters.
@@ -378,8 +475,10 @@ export default function GameScreen({ visible = false, session, camera: source, o
 
   useEffect(() => {
     if (!visible) {
-      for (const key of ['gamePhase', 'gameReady', 'gameCountdown', 'gameTimeMs', 'gameScores', 'gameCalibrationProgress', 'gameCalibrationPlayers', 'gameCalibrationPreview', 'gameCalibrationVideo', 'gameCameraStatus', 'gameCameraModel', 'gameCameraMessage', 'gameCameraInterrupted', 'gamePairing']) delete gl.domElement.dataset[key];
-      st.reported = '';
+      const { dataset } = gl.domElement;
+      for (const key of GAME_DATA_KEYS) delete dataset[key];
+      st.reported = {};
+      st.drawn = '';
     }
     ui.invalidate();
   }, [visible, gl, st, ui]);

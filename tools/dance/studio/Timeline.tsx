@@ -54,11 +54,13 @@ export default function Timeline({ dance, clock, selection, onSelect, keys, onKe
     });
     return out;
   }, [dance, selection.dancer, selection.control]);
+  const dancerKeyTimes = useMemo(() => dance.dancers.map(d => keyTimes(d)), [dance]);
   const height = (rows.length ? rows[rows.length - 1].y + rows[rows.length - 1].h : RULER) + 8;
   const drag = useRef<{ kind: 'seek' } | { kind: 'keys'; x: number; moved: boolean; base: KeySelection } | null>(null);
-  const latest = useRef({ dance, rows, view, width, selection, keys, height });
+  const latest = useRef({ dance, rows, dancerKeyTimes, view, width, selection, keys, height });
   const dirty = useRef(true);
-  latest.current = { dance, rows, view, width, selection, keys, height };
+  const redraw = useRef(() => {});
+  latest.current = { dance, rows, dancerKeyTimes, view, width, selection, keys, height };
   const toX = (t: number, v = view) => GUTTER + (t - v.start) / v.msPerPx;
   const toT = (x: number, v = view) => v.start + (x - GUTTER) * v.msPerPx;
 
@@ -71,9 +73,9 @@ export default function Timeline({ dance, clock, selection, onSelect, keys, onKe
   }, []);
   useEffect(() => {
     let frame = 0, last = '';
+    const stop = () => { if (frame) { cancelAnimationFrame(frame); frame = 0; } };
     const draw = () => {
-      frame = requestAnimationFrame(draw);
-      const { dance, rows, view, width, selection, keys, height } = latest.current, t = clock.now();
+      const { dance, rows, dancerKeyTimes, view, width, selection, keys, height } = latest.current, t = clock.now();
       // Keep the playhead in view while playing.
       if (clock.playing) {
         const x = GUTTER + (t - view.start) / view.msPerPx;
@@ -89,12 +91,24 @@ export default function Timeline({ dance, clock, selection, onSelect, keys, onKe
       if (c.width !== Math.round(width * dpr) || c.height !== Math.round(height * dpr)) { c.width = Math.round(width * dpr); c.height = Math.round(height * dpr); }
       const g = c.getContext('2d')!;
       g.setTransform(dpr, 0, 0, dpr, 0, 0);
-      paint(g, { dance, rows, view, width, height, selection, keys, t });
+      paint(g, { dance, rows, dancerKeyTimes, view, width, height, selection, keys, t });
     };
-    draw();
-    return () => cancelAnimationFrame(frame);
+    const tick = () => {
+      frame = 0;
+      draw();
+      if (clock.playing) frame = requestAnimationFrame(tick);
+    };
+    const sync = () => {
+      draw();
+      if (clock.playing) { if (!frame) frame = requestAnimationFrame(tick); }
+      else stop();
+    };
+    redraw.current = sync;
+    sync();
+    const unsub = clock.subscribe(sync);
+    return () => { unsub(); stop(); };
   }, [clock]);
-  useEffect(() => { dirty.current = true; }, [dance, rows, selection, keys]);
+  useEffect(() => { dirty.current = true; redraw.current(); }, [dance, rows, dancerKeyTimes, selection, keys, view, width, height]);
 
   // Where a key's diamond is on the page, for scripted tests and tools.
   useEffect(() => {
@@ -116,7 +130,7 @@ export default function Timeline({ dance, clock, selection, onSelect, keys, onKe
   };
   const rowAt = (y: number) => rows.find(r => y >= r.y && y < r.y + r.h) ?? null;
   const keyAt = (row: Row, x: number): number | null => {
-    const times = row.kind === 'dancer' ? keyTimes(row.dancer) : (row.dancer.layers[row.layer].channels[row.channel!] ?? []).map(k => k.t);
+    const times = row.kind === 'dancer' ? (dancerKeyTimes[row.index] ?? []) : (row.dancer.layers[row.layer].channels[row.channel!] ?? []).map(k => k.t);
     let best: number | null = null, bestD = 7;
     for (const k of times) { const d = Math.abs(toX(k + row.dancer.timeOffsetMs) - x); if (d < bestD) { bestD = d; best = k; } }
     return best;
@@ -192,12 +206,12 @@ export default function Timeline({ dance, clock, selection, onSelect, keys, onKe
 
 // ---- Painting ----
 
-interface Paint { dance: Dance; rows: Row[]; view: { start: number; msPerPx: number }; width: number; height: number; selection: Selection; keys: KeySelection | null; t: number; }
+interface Paint { dance: Dance; rows: Row[]; dancerKeyTimes: readonly (readonly number[])[]; view: { start: number; msPerPx: number }; width: number; height: number; selection: Selection; keys: KeySelection | null; t: number; }
 function niceStep(msPerPx: number) {
   for (const step of [10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 30000, 60000]) if (step / msPerPx >= 70) return step;
   return 120000;
 }
-function paint(g: CanvasRenderingContext2D, { dance, rows, view, width, height, selection, keys, t }: Paint) {
+function paint(g: CanvasRenderingContext2D, { dance, rows, dancerKeyTimes, view, width, height, selection, keys, t }: Paint) {
   const toX = (ms: number) => GUTTER + (ms - view.start) / view.msPerPx;
   g.clearRect(0, 0, width, height);
   g.fillStyle = '#0f252c'; g.fillRect(0, 0, width, height);
@@ -270,7 +284,7 @@ function paint(g: CanvasRenderingContext2D, { dance, rows, view, width, height, 
         g.fillRect(a, row.y + row.h - 6 - (lane > 1 ? 4 : 0), b - a, 3);
         if (b - a > 40) { g.fillStyle = '#f5e6c8'; g.font = '600 9px Nunito, sans-serif'; g.fillText(CONTACT_TAGS[c.control], a + 2, row.y + 9); }
       });
-      const times = keyTimes(row.dancer);
+      const times = dancerKeyTimes[row.index] ?? [];
       const selected = keys && keys.dancer === row.dancer.id && !keys.channel ? keys.times : [];
       for (const k of times) diamond(g, toX(k + off), row.y + row.h / 2 - 1, 5, color, selected.includes(k) ? 'selected' : 'auto', 'smooth');
     } else {

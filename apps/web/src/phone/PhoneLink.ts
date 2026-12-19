@@ -98,19 +98,33 @@ export { HANDS_MIN_HZ, HANDS_SLOW_MS };
 // A camera to choose from (PhoneLink.cameras()).
 export interface PhoneCamera { id: string; label: string; }
 
+const LABEL_USER = /\b(front|user|selfie)\b/i;
+const LABEL_ENV = /\b(back|rear|environment)\b/i;
+const IOS_CAMERA = /^(front|back)( \w+)* camera$/i;
+const ANDROID_CAMERA = /^camera2? \d+, facing (front|back)$/i;
+const FACING_FRONT = /facing front$/i;
+const FACING_BACK = /facing back$/i;
+const DEFAULT_SIDES: PhoneCamera[] = [{ id: 'facing:environment', label: 'Back camera' }, { id: 'facing:user', label: 'Front camera' }];
+const DEFAULT_SIDE_BY_ID: Record<string, PhoneCamera> = {
+  'facing:environment': { id: 'facing:environment', label: 'Back camera (default)' },
+  'facing:user': { id: 'facing:user', label: 'Front camera (default)' },
+};
+
 /** Which way a camera faces, going by its name (iOS: "Back Ultra Wide Camera", Android: "camera2 1, facing front"). */
 export function labelFacing(label: string): Facing | undefined {
-  if (/\b(front|user|selfie)\b/i.test(label)) return 'user';
-  if (/\b(back|rear|environment)\b/i.test(label)) return 'environment';
+  if (LABEL_USER.test(label)) return 'user';
+  if (LABEL_ENV.test(label)) return 'environment';
   return undefined;
 }
 
 /** A camera's name for the list: iOS's as they are ("Back ultra wide camera"), Android's numbered by side. */
 export function cameraName(camera: CameraInfo, before: readonly CameraInfo[]) {
-  if (/^(front|back)( \w+)* camera$/i.test(camera.label)) return camera.label[0] + camera.label.slice(1).toLowerCase();
-  const facing = /^camera2? \d+, facing (front|back)$/i.exec(camera.label)?.[1].toLowerCase();
+  if (IOS_CAMERA.test(camera.label)) return camera.label[0] + camera.label.slice(1).toLowerCase();
+  const facing = ANDROID_CAMERA.exec(camera.label)?.[1].toLowerCase();
   if (!facing) return camera.label;
-  const n = before.filter((other) => new RegExp(`facing ${facing}$`, 'i').test(other.label)).length;
+  const match = facing === 'front' ? FACING_FRONT : FACING_BACK;
+  let n = 0;
+  for (let i = 0; i < before.length; i++) if (match.test(before[i].label)) n++;
   return `${facing === 'front' ? 'Front' : 'Back'} camera${n ? ` ${n + 1}` : ''}`;
 }
 
@@ -139,15 +153,18 @@ export function linkCode(url: URL) {
   return isPairingCode(code) ? code : '';
 }
 let snapshotCanvas: HTMLCanvasElement | null = null;
+let snapshotCtx: CanvasRenderingContext2D | null = null;
 /** The video's current picture as a small JPEG (one canvas, reused). */
 export async function captureJpeg(video: HTMLVideoElement, longSide: number): Promise<ArrayBuffer | null> {
   const { videoWidth: w, videoHeight: h } = video;
   if (video.readyState < 2 || !w || !h) return null;
   const scale = Math.min(1, longSide / Math.max(w, h));
+  const cw = Math.round(w * scale), ch = Math.round(h * scale);
   const canvas = snapshotCanvas ??= document.createElement('canvas');
-  canvas.width = Math.round(w * scale); canvas.height = Math.round(h * scale);
+  if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
   // A canvas in memory, not on the GPU: encoding it then needs no readback from the GPU.
-  canvas.getContext('2d', { willReadFrequently: true })?.drawImage(video, 0, 0, canvas.width, canvas.height);
+  const ctx = snapshotCtx ??= canvas.getContext('2d', { willReadFrequently: true });
+  ctx?.drawImage(video, 0, 0, cw, ch);
   const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', RELAY_PREVIEW_QUALITY));
   return blob ? blob.arrayBuffer() : null;
 }
@@ -205,6 +222,8 @@ export class PhoneLink {
   nextFrameAt = -Infinity;
   /** Since when tracking has been too slow with the hand model on (null: it isn't). */
   handsSlowSince: number | null = null;
+  cachedDeviceCameras: { ref: readonly CameraInfo[]; items: PhoneCamera[] } | null = null;
+  cachedCameras: { ref: readonly CameraInfo[]; chosen: string; list: PhoneCamera[] } | null = null;
   constructor({ camera, base = PAIRING_BASE, fetch: fetchFn, createStream, createConnection, now = () => performance.now(), device = deviceName(), cameraRetryMs = 2000,
     createSocket, captureFrame = captureJpeg }: PhoneLinkOptions = {}) {
     this.camera = camera ?? new WebcamPoseSource({ settingsKey: 'aerodance-phone', adaptToResize: true });
@@ -468,6 +487,7 @@ export class PhoneLink {
   /** Puts the camera on the video track while the game previews it, and takes it off after. */
   updateVideo() {
     if (this.link) { this.updateFrames(); return; }
+    if (!this.previewWanted && !this.sentTrack) return;
     const sender = this.videoSender;
     const track = (this.previewWanted && this.camera.stream?.getVideoTracks()[0]) || null;
     if (!sender || track === this.sentTrack) return;
@@ -541,12 +561,19 @@ export class PhoneLink {
    * A side chosen without a particular camera stays on the list too, as the side's default.
    */
   cameras(): PhoneCamera[] {
-    const sides = [{ id: 'facing:environment', label: 'Back camera' }, { id: 'facing:user', label: 'Front camera' }];
     const listed = this.camera.view.cameras;
-    if (!listed.length) return sides;
+    if (!listed.length) return DEFAULT_SIDES;
     const chosen = this.chosenCamera();
-    return [...sides.filter((side) => side.id === chosen).map((side) => ({ ...side, label: `${side.label} (default)` })),
-      ...listed.map((camera, i) => ({ id: `device:${camera.deviceId}`, label: cameraName(camera, listed.slice(0, i)) }))];
+    if (this.cachedCameras?.ref === listed && this.cachedCameras.chosen === chosen) return this.cachedCameras.list;
+    let devices = this.cachedDeviceCameras?.ref === listed ? this.cachedDeviceCameras.items : null;
+    if (!devices) {
+      devices = listed.map((camera, i) => ({ id: `device:${camera.deviceId}`, label: cameraName(camera, listed.slice(0, i)) }));
+      this.cachedDeviceCameras = { ref: listed, items: devices };
+    }
+    const side = DEFAULT_SIDE_BY_ID[chosen];
+    const list = side ? [side, ...devices] : devices;
+    this.cachedCameras = { ref: listed, chosen, list };
+    return list;
   }
 
   /** The chosen camera's id in cameras(): the one running, or the way the phone was asked to face. */

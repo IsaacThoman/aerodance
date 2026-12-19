@@ -1,7 +1,8 @@
 import { Component, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { createPortal, useFrame, useThree } from '@react-three/fiber';
+import { createPortal, useFrame, useLoader, useThree } from '@react-three/fiber';
 import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import Character from '../../../../packages/character/Character.tsx';
 import type { CharacterAppearance } from '../../../../packages/character/Character.tsx';
@@ -9,6 +10,7 @@ import { POP_DURATION } from '../../../../packages/character/balloonPop.ts';
 import { loadMotion } from '../../../../packages/character/motion.ts';
 import { MAX_PLAYERS } from '../../../../packages/pose/choreography.ts';
 import type { MotionTake } from '../../../../packages/pose/motion.ts';
+import modelUrl from '../../../../packages/character/assets/aero-character.glb?url';
 import motionUrl from '../../../../packages/character/assets/dance.adpose?url';
 import DancerEntrance, { DURATION as ENTRANCE_END, LEAD_SECONDS as ENTRANCE_LEAD } from '../../../../packages/stages/shared/DancerEntrance.tsx';
 import { PLAYER_COLORS } from './layout.ts';
@@ -131,9 +133,11 @@ export interface MenuDancersProps {
   raised?: boolean;
   /** Dancers on the puck, one per player (1-4). */
   count?: number;
+  /** Mount all 4 dancers (when opening Players / Song Select) so 3-4 enter smoothly. */
+  preloadAll?: boolean;
 }
 
-export default function MenuDancers({ visible = true, raised = false, count = 2 }: MenuDancersProps) {
+export default function MenuDancers({ visible = true, raised = false, count = 2, preloadAll = false }: MenuDancersProps) {
   const gl = useThree((state) => state.gl);
   const camera = useThree((state) => state.camera);
   const [motion, setMotion] = useState<MotionTake | null>(null);
@@ -145,8 +149,22 @@ export default function MenuDancers({ visible = true, raised = false, count = 2 
   const active = useRef(true);
   const lift = useRef(0);
   const n = clampCount(count);
+  const nRef = useRef(n);
+  nRef.current = n;
+  const maxMounted = useRef(Math.max(2, n));
+  if (preloadAll) maxMounted.current = APPEARANCES.length;
+  else if (n > maxMounted.current) maxMounted.current = n;
   const spots = useRef<(THREE.Group | null)[]>([]);
   const placed = useRef<boolean[]>([]);
+  const slotRefs = useMemo(() => APPEARANCES.map((_, i) => (g: THREE.Group | null) => {
+    if (g && !placed.current[i]) {
+      placed.current[i] = true;
+      const cur = nRef.current;
+      [g.position.x, g.position.z] = slot(Math.min(i, cur - 1), cur);
+      g.visible = i < cur;
+    }
+    spots.current[i] = g;
+  }), []);
   const initial = useRef(n);
   const dancers = useRef<Dancer[]>(APPEARANCES.map((_, i) => ({ phase: i < n ? 'in' : 'out', t: 0 })));
   const lastCount = useRef(n);
@@ -162,6 +180,8 @@ export default function MenuDancers({ visible = true, raised = false, count = 2 
     return { clock, timeMs: () => clock.ms };
   }), []);
   useEffect(() => {
+    // Download the 1.8 MB character GLB in parallel with dance.adpose instead of waiting for motion first.
+    useLoader.preload(GLTFLoader, modelUrl);
     const controller = new AbortController();
     fetch(motionUrl, { signal: controller.signal })
       .then((response) => {
@@ -298,19 +318,8 @@ export default function MenuDancers({ visible = true, raised = false, count = 2 
         <Quiet>
           <Suspense fallback={null}>
             <Puck />
-            {APPEARANCES.map((appearance, i) => (
-              <group
-                key={i}
-                ref={(g) => {
-                  // Placed once; after that the frame loop moves it, so a new count never snaps it.
-                  if (g && !placed.current[i]) {
-                    placed.current[i] = true;
-                    [g.position.x, g.position.z] = slot(Math.min(i, n - 1), n);
-                    g.visible = i < n;
-                  }
-                  spots.current[i] = g;
-                }}
-              >
+            {APPEARANCES.slice(0, maxMounted.current).map((appearance, i) => (
+              <group key={i} ref={slotRefs[i]}>
                 <DancerEntrance timeMs={entrances[i].timeMs} color={appearance.color} seed={i + 1} ripple={false}>
                   {/* Mirrored inside the entrance, as on the stages: a mirrored entrance would turn its bubbles' backs to the camera. */}
                   <group scale={[-1, 1, 1]}>

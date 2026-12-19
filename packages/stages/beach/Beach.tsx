@@ -1,4 +1,4 @@
-import { useMemo, useRef } from 'react';
+import { useLayoutEffect, useMemo, useRef } from 'react';
 import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
 import { useDisposable } from '../shared/hooks.ts';
@@ -215,20 +215,37 @@ function BeachBalls() {
     patchMaterial(new THREE.MeshPhysicalMaterial({ vertexColors: true, roughness: 0.25, clearcoat: 1, clearcoatRoughness: 0.05 }), { key: 'ball' }),
   );
   const dummy = useMemo(() => new THREE.Object3D(), []);
-  useFrame(() => {
+  useLayoutEffect(() => {
     const m = mesh.current;
     if (!m) return;
-    const t = world.uTime.value;
     BALLS.forEach((b, i) => {
-      const y = b.float ? world.uWaterY.value + b.r * 0.55 + Math.sin(t * 1.6 + i) * 0.05 : sandHeight(b.x, b.z) + b.r * 0.92;
-      const x = b.float ? b.x + Math.sin(t * 0.21) * 1.2 : b.x;
-      dummy.position.set(x, y, b.z);
-      dummy.rotation.set(b.float ? Math.sin(t * 1.3) * 0.25 : 0.3 + i, b.float ? t * 0.2 : i * 1.7, b.float ? Math.cos(t * 1.1) * 0.2 : 0.2);
+      const y = b.float ? world.uWaterY.value + b.r * 0.55 : sandHeight(b.x, b.z) + b.r * 0.92;
+      dummy.position.set(b.x, y, b.z);
+      dummy.rotation.set(b.float ? 0 : 0.3 + i, b.float ? 0 : i * 1.7, b.float ? 0 : 0.2);
       dummy.scale.setScalar(b.r);
       dummy.updateMatrix();
       m.setMatrixAt(i, dummy.matrix);
     });
     m.instanceMatrix.needsUpdate = true;
+  }, [dummy]);
+  useFrame(() => {
+    const m = mesh.current;
+    if (!m) return;
+    const t = world.uTime.value;
+    let dirty = false;
+    for (let i = 0; i < BALLS.length; i++) {
+      const b = BALLS[i];
+      if (!b.float) continue;
+      const y = world.uWaterY.value + b.r * 0.55 + Math.sin(t * 1.6 + i) * 0.05;
+      const x = b.x + Math.sin(t * 0.21) * 1.2;
+      dummy.position.set(x, y, b.z);
+      dummy.rotation.set(Math.sin(t * 1.3) * 0.25, t * 0.2, Math.cos(t * 1.1) * 0.2);
+      dummy.scale.setScalar(b.r);
+      dummy.updateMatrix();
+      m.setMatrixAt(i, dummy.matrix);
+      dirty = true;
+    }
+    if (dirty) m.instanceMatrix.needsUpdate = true;
   });
   return <instancedMesh ref={mesh} args={[geometry, material, BALLS.length]} castShadow frustumCulled={false} />;
 }

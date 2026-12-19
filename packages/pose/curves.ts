@@ -57,17 +57,58 @@ export function evaluate(keys: readonly CurveKey[], t: number, out: number[] = [
   if (i < 0) { for (let c = 0; c < size; c++) out[c] = keys[0].v[c]; return out; }
   if (i >= n - 1 || t === keys[i].t) { for (let c = 0; c < size; c++) out[c] = keys[i].v[c]; return out; }
   const a = keys[i], b = keys[i + 1], interp = a.interp ?? 'smooth';
+  if (interp === 'hold') { for (let c = 0; c < size; c++) out[c] = a.v[c]; return out; }
   const span = b.t - a.t, u = (t - a.t) / span;
+  if (interp === 'linear') {
+    for (let c = 0; c < size; c++) out[c] = a.v[c] + (b.v[c] - a.v[c]) * u;
+    return out;
+  }
+  const u2 = u * u, u3 = u2 * u;
+  const h00 = 2 * u3 - 3 * u2 + 1, h10 = u3 - 2 * u2 + u, h01 = -2 * u3 + 3 * u2, h11 = u3 - u2;
   for (let c = 0; c < size; c++) {
-    if (interp === 'hold') out[c] = a.v[c];
-    else if (interp === 'linear') out[c] = a.v[c] + (b.v[c] - a.v[c]) * u;
-    else {
-      const m0 = tangent(keys, i, 'out', c) * span, m1 = tangent(keys, i + 1, 'in', c) * span;
-      const u2 = u * u, u3 = u2 * u;
-      out[c] = (2 * u3 - 3 * u2 + 1) * a.v[c] + (u3 - 2 * u2 + u) * m0 + (-2 * u3 + 3 * u2) * b.v[c] + (u3 - u2) * m1;
-    }
+    const m0 = tangent(keys, i, 'out', c) * span, m1 = tangent(keys, i + 1, 'in', c) * span;
+    out[c] = h00 * a.v[c] + h10 * m0 + h01 * b.v[c] + h11 * m1;
   }
   return out;
+}
+/** Precomputes Hermite tangents for repeated evaluation with a sequential cursor hint. */
+export function createCurveSampler(keys: readonly CurveKey[]): (t: number, out?: number[]) => number[] {
+  const n = keys.length;
+  if (!n) throw Error('A curve needs at least one key');
+  const size = keys[0].v.length, segments = n - 1;
+  const mOut = new Float64Array(segments * size), mIn = new Float64Array(segments * size);
+  for (let i = 0; i < segments; i++) {
+    if ((keys[i].interp ?? 'smooth') !== 'smooth') continue;
+    const span = keys[i + 1].t - keys[i].t, base = i * size;
+    for (let c = 0; c < size; c++) {
+      mOut[base + c] = tangent(keys, i, 'out', c) * span;
+      mIn[base + c] = tangent(keys, i + 1, 'in', c) * span;
+    }
+  }
+  let lastIndex = 0;
+  return (t: number, out: number[] = []): number[] => {
+    out.length = size;
+    if (t <= keys[0].t) { for (let c = 0; c < size; c++) out[c] = keys[0].v[c]; return out; }
+    if (t >= keys[segments].t) { lastIndex = segments; for (let c = 0; c < size; c++) out[c] = keys[segments].v[c]; return out; }
+    let i: number;
+    if (lastIndex < segments && keys[lastIndex].t <= t && t < keys[lastIndex + 1].t) i = lastIndex;
+    else if (lastIndex + 1 < segments && keys[lastIndex + 1].t <= t && t < keys[lastIndex + 2].t) i = ++lastIndex;
+    else { i = keyIndexAt(keys, t); lastIndex = i; }
+    const a = keys[i];
+    if (t === a.t) { for (let c = 0; c < size; c++) out[c] = a.v[c]; return out; }
+    const b = keys[i + 1], interp = a.interp ?? 'smooth';
+    if (interp === 'hold') { for (let c = 0; c < size; c++) out[c] = a.v[c]; return out; }
+    const u = (t - a.t) / (b.t - a.t);
+    if (interp === 'linear') {
+      for (let c = 0; c < size; c++) out[c] = a.v[c] + (b.v[c] - a.v[c]) * u;
+      return out;
+    }
+    const u2 = u * u, u3 = u2 * u;
+    const h00 = 2 * u3 - 3 * u2 + 1, h10 = u3 - 2 * u2 + u, h01 = -2 * u3 + 3 * u2, h11 = u3 - u2;
+    const base = i * size;
+    for (let c = 0; c < size; c++) out[c] = h00 * a.v[c] + h10 * mOut[base + c] + h01 * b.v[c] + h11 * mIn[base + c];
+    return out;
+  };
 }
 /** Value and velocity (per second) at t, by central difference over 1 ms. */
 export function velocity(keys: readonly CurveKey[], t: number): number[] {

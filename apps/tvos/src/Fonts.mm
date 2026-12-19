@@ -32,7 +32,7 @@ bool Parse(const std::string &css, Font &f) {
   else if (unit == "%") size *= 0.16;
   f.size = size;
   std::string before = css.substr(0, m.position(0));
-  std::regex ws("\\s+");
+  static const std::regex ws("\\s+");
   for (std::sregex_token_iterator it(before.begin(), before.end(), ws, -1), end; it != end; ++it) {
     std::string t = Lower(it->str());
     if (t.empty() || t == "normal" || t == "small-caps") continue;

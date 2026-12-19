@@ -112,9 +112,24 @@ export function mergeTiles<P extends Point>(found: readonly { points: P[]; tile:
  * whoever their outstretched arms reach over in view.
  */
 export function outline(points: readonly Point[]): Box {
-  const core = points.filter((_, i) => i < 13 || i > 22), sure = core.filter(reliable), use = sure.length ? sure : core;
-  const xs = use.map(p => p.x), ys = use.map(p => p.y);
-  const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+  let sx0 = Infinity, sx1 = -Infinity, sy0 = Infinity, sy1 = -Infinity, hasSure = false;
+  let ax0 = Infinity, ax1 = -Infinity, ay0 = Infinity, ay1 = -Infinity;
+  for (let i = 0; i < points.length; i++) {
+    if (i >= 13 && i <= 22) continue;
+    const p = points[i];
+    if (p.x < ax0) ax0 = p.x;
+    if (p.x > ax1) ax1 = p.x;
+    if (p.y < ay0) ay0 = p.y;
+    if (p.y > ay1) ay1 = p.y;
+    if (reliable(p)) {
+      hasSure = true;
+      if (p.x < sx0) sx0 = p.x;
+      if (p.x > sx1) sx1 = p.x;
+      if (p.y < sy0) sy0 = p.y;
+      if (p.y > sy1) sy1 = p.y;
+    }
+  }
+  const x0 = hasSure ? sx0 : ax0, x1 = hasSure ? sx1 : ax1, y0 = hasSure ? sy0 : ay0, y1 = hasSure ? sy1 : ay1;
   const px = 0.25 * (x1 - x0), py = 0.1 * (y1 - y0);
   return { x0: x0 - px, x1: x1 + px, y0: y0 - 2 * py, y1: y1 + py };
 }
@@ -129,9 +144,25 @@ export function outline(points: readonly Point[]): Box {
 export function hidden<P extends Point>(found: readonly { points: P[]; tile: Tile }[], kept: readonly P[][], tiles: readonly Tile[]): Box[][] {
   // (Only people whose torsos are sure: a copy cut off at its strip's edge may be no use to the
   // tracker, and the strip that would see them whole mustn't lose them for it.)
-  return tiles.map(tile => found.some(f => f.tile === tile && kept.includes(f.points)) ? []
-    : found.filter(f => f.tile !== tile && kept.includes(f.points) && TORSO.every(i => reliable(f.points[i]))).map(f => outline(f.points))
-      .filter(b => b.x1 > tile.x && b.x0 < tile.x + tile.width));
+  const keptTiles = new Set<Tile>();
+  const boxes: { tile: Tile; box: Box }[] = [];
+  for (let i = 0; i < found.length; i++) {
+    const f = found[i];
+    if (!kept.includes(f.points)) continue;
+    keptTiles.add(f.tile);
+    if (reliable(f.points[11]) && reliable(f.points[12]) && reliable(f.points[23]) && reliable(f.points[24])) {
+      boxes.push({ tile: f.tile, box: outline(f.points) });
+    }
+  }
+  return tiles.map(tile => {
+    if (keptTiles.has(tile)) return [];
+    const out: Box[] = [];
+    for (let i = 0; i < boxes.length; i++) {
+      const entry = boxes[i];
+      if (entry.tile !== tile && entry.box.x1 > tile.x && entry.box.x0 < tile.x + tile.width) out.push(entry.box);
+    }
+    return out;
+  });
 }
 
 const overlaps = (a: Box, b: Box) => a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;

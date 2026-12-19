@@ -12,6 +12,7 @@ const NODE = { destination: 0, gain: 1, source: 2, compressor: 3 } as const;
 const EV = { value: 0, set: 1, linear: 2, exponential: 3, target: 4, cancel: 5 } as const;
 
 let nextNode = 1;
+const timestampScratch = new Float64Array(2);
 // Sources that have started and not ended yet, to fire 'ended' on. A source leaves as soon as it
 // ends, so a stopped source (and its AudioBuffer) isn't kept alive here.
 let ended: Map<number, AudioBufferSourceNodeShim> = new Map();
@@ -177,7 +178,10 @@ export class AudioContextShim extends EventTargetShim {
   get currentTime() { return N.audio(A.time) as number; }
   get baseLatency() { return 0.005; }
   get outputLatency() { return N.audio(A.latency) as number; }
-  getOutputTimestamp() { const [contextTime, performanceTime] = N.audio(A.timestamp) as [number, number]; return { contextTime, performanceTime }; }
+  getOutputTimestamp() {
+    N.audio(A.timestamp, timestampScratch);
+    return { contextTime: timestampScratch[0], performanceTime: timestampScratch[1] };
+  }
   _setState(s: 'running' | 'suspended' | 'closed') { if (this.state === s) return; this.state = s; this.dispatchEvent(new EventShim('statechange')); }
   resume() { N.audio(A.resume); this._setState('running'); return Promise.resolve(); }
   suspend() { N.audio(A.suspend); this._setState('suspended'); return Promise.resolve(); }

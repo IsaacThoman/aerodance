@@ -207,46 +207,55 @@ function bake(gl: THREE.WebGLRenderer, target: THREE.WebGLRenderTarget, material
   material.dispose();
 }
 
+interface CachedPondMaps {
+  floor: THREE.WebGLRenderTarget;
+  detail: THREE.WebGLRenderTarget;
+  pads: THREE.DataTexture;
+}
+
+const pondMapCache = new WeakMap<THREE.WebGLRenderer, CachedPondMaps>();
+
 /**
- * Bakes the pond's maps and hands them to the shared uniforms, before the first frame. Made,
- * baked and disposed of together in one effect, so a remount never leaves a disposed (empty)
- * map behind.
+ * Bakes the pond's maps once per renderer (cached in a WeakMap) and hands them to the shared
+ * uniforms before the first frame, so remounting Koi reuses them without re-baking.
  */
 export function usePondMaps(shared: PondUniforms): void {
   const gl = useThree((s) => s.gl);
   useLayoutEffect(() => {
-    const floor = new THREE.WebGLRenderTarget(FLOOR_SIZE[0], FLOOR_SIZE[1], {
-      depthBuffer: false,
-      generateMipmaps: true,
-      minFilter: THREE.LinearMipmapLinearFilter,
-      magFilter: THREE.LinearFilter,
-    });
-    const detail = new THREE.WebGLRenderTarget(DETAIL_SIZE, DETAIL_SIZE, {
-      depthBuffer: false,
-      generateMipmaps: true,
-      minFilter: THREE.LinearMipmapLinearFilter,
-      magFilter: THREE.LinearFilter,
-      wrapS: THREE.RepeatWrapping,
-      wrapT: THREE.RepeatWrapping,
-    });
-    const pads = padField();
-    const rect = new THREE.Vector4(MAP_RECT.min[0], MAP_RECT.min[1], MAP_RECT.size[0], MAP_RECT.size[1]);
-    bake(gl, floor, shaderMaterial({
-      uniforms: { ...shared, uRect: { value: rect }, uTexel: { value: MAP_RECT.size[0] / FLOOR_SIZE[0] } },
-      vertexShader: bakeVertex,
-      fragmentShader: floorBakeFragment,
-    }));
-    bake(gl, detail, shaderMaterial({ uniforms: { ...shared }, vertexShader: bakeVertex, fragmentShader: detailBakeFragment }));
-    shared.uFloorMap.value = floor.texture;
-    shared.uDetailMap.value = detail.texture;
-    shared.uPadField.value = pads;
+    let cached = pondMapCache.get(gl);
+    if (!cached) {
+      const floor = new THREE.WebGLRenderTarget(FLOOR_SIZE[0], FLOOR_SIZE[1], {
+        depthBuffer: false,
+        generateMipmaps: true,
+        minFilter: THREE.LinearMipmapLinearFilter,
+        magFilter: THREE.LinearFilter,
+      });
+      const detail = new THREE.WebGLRenderTarget(DETAIL_SIZE, DETAIL_SIZE, {
+        depthBuffer: false,
+        generateMipmaps: true,
+        minFilter: THREE.LinearMipmapLinearFilter,
+        magFilter: THREE.LinearFilter,
+        wrapS: THREE.RepeatWrapping,
+        wrapT: THREE.RepeatWrapping,
+      });
+      const pads = padField();
+      const rect = new THREE.Vector4(MAP_RECT.min[0], MAP_RECT.min[1], MAP_RECT.size[0], MAP_RECT.size[1]);
+      bake(gl, floor, shaderMaterial({
+        uniforms: { ...shared, uRect: { value: rect }, uTexel: { value: MAP_RECT.size[0] / FLOOR_SIZE[0] } },
+        vertexShader: bakeVertex,
+        fragmentShader: floorBakeFragment,
+      }));
+      bake(gl, detail, shaderMaterial({ uniforms: { ...shared }, vertexShader: bakeVertex, fragmentShader: detailBakeFragment }));
+      cached = { floor, detail, pads };
+      pondMapCache.set(gl, cached);
+    }
+    shared.uFloorMap.value = cached.floor.texture;
+    shared.uDetailMap.value = cached.detail.texture;
+    shared.uPadField.value = cached.pads;
     return () => {
       shared.uFloorMap.value = null;
       shared.uDetailMap.value = null;
       shared.uPadField.value = null;
-      floor.dispose();
-      detail.dispose();
-      pads.dispose();
     };
   }, [gl, shared]);
 }

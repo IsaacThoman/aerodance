@@ -98,6 +98,7 @@ export function Lake() {
           vec2 slope = (a.xy + b.zw * 0.6) * 0.16;
           // Falls churn the water around their feet.
           float foam = 0.0;
+          float foamNoise = tnoise(p * 0.35 + uTime * vec2(0.2, -0.1)).r;
           for (int i = 0; i < ${MAX_FOAM}; i++) {
             vec4 f = uFeet[i];
             if (f.w < 0.5) continue;
@@ -106,7 +107,7 @@ export function Lake() {
             float ring = sin(r * 0.9 - uTime * 3.0) * 0.5 + 0.5;
             float reach = f.z * 2.6;
             float k = exp(-r / reach);
-            foam += k * (0.55 + 0.45 * ring) * smoothstep(-0.2, 0.5, tnoise(p * 0.35 + uTime * vec2(0.2, -0.1)).r + k);
+            foam += k * (0.55 + 0.45 * ring) * smoothstep(-0.2, 0.5, foamNoise + k);
             slope += normalize(d + 1e-3) * k * 0.25 * ring;
           }
           vec3 n = normalize(vec3(-slope.x, 1.0, -slope.y));

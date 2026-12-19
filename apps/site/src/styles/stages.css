@@ -213,16 +213,16 @@
 }
 
 /* How far the stage on show is through its clip, up to the next one's coming in: stages.ts
-   sets --progress from the clip's own clock, so it holds still with the clip. */
-.stab::after {
-  content: "";
+   updates this bar's scaleX from the clip's own clock without invalidating styles on .stab. */
+.stab__bar {
   position: absolute;
   inset: auto 0 0;
   z-index: 1;
   height: 3px;
   background: linear-gradient(90deg, var(--a), #fff);
   transform-origin: left;
-  scale: var(--progress, 0) 1;
+  transform: scaleX(0);
+  pointer-events: none;
 }
 
 @media (max-width: 760px) {

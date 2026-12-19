@@ -47,6 +47,7 @@ export async function bakeCutouts(gl: THREE.WebGLRenderer, poses: readonly Cutou
   const previous = { target: gl.getRenderTarget(), color: gl.getClearColor(new THREE.Color()), alpha: gl.getClearAlpha() };
   const results: Cutout[] = [];
   const skeletons = new Set<THREE.Skeleton>();
+  const bodyPos = new THREE.Vector3();
   try {
     gl.setClearColor(0x000000, 0);
     for (const pose of poses) {
@@ -85,7 +86,7 @@ export async function bakeCutouts(gl: THREE.WebGLRenderer, poses: readonly Cutou
       camera.position.set(0, 0, box.max.z + 5);
       camera.updateProjectionMatrix();
       target.setSize(W, H);
-      // Each pass's pixels, rows from the top.
+      // Each pass's RGBA pixels (WebGL bottom-up rows).
       const pass = (material: THREE.Material | null) => {
         const pixels = new Uint8Array(W * H * 4);
         scene.overrideMaterial = material;
@@ -93,25 +94,36 @@ export async function bakeCutouts(gl: THREE.WebGLRenderer, poses: readonly Cutou
         gl.clear();
         gl.render(scene, camera);
         gl.readRenderTargetPixels(target, 0, 0, W, H, pixels);
-        return (x: number, y: number, channel: number) => pixels[((H - 1 - y) * W + x) * 4 + channel];
+        return pixels;
       };
-      const id = pass(null), near = pass(depthMaterial);
+      const idPixels = pass(null), nearPixels = pass(depthMaterial);
       scene.overrideMaterial = null;
 
       let x0 = W, y0 = H, x1 = -1, y1 = -1;
-      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
-        if (id(x, y, 3) <= THRESHOLD) continue;
-        x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y);
+      for (let y = 0; y < H; y++) {
+        const row = (H - 1 - y) * W;
+        for (let x = 0; x < W; x++) {
+          if (idPixels[(row + x) * 4 + 3] <= THRESHOLD) continue;
+          if (x < x0) x0 = x;
+          if (x > x1) x1 = x;
+          if (y < y0) y0 = y;
+          if (y > y1) y1 = y;
+        }
       }
       if (x1 < 0) throw Error('The dancer drew nothing in this pose');
       const w = x1 - x0 + 1, h = y1 - y0 + 1, part = new Uint8Array(w * h), depth = new Uint8Array(w * h);
-      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-        if (id(x + x0, y + y0, 3) <= THRESHOLD) continue;
-        part[y * w + x] = Math.round(id(x + x0, y + y0, 0) / ID_STEP);
-        depth[y * w + x] = near(x + x0, y + y0, 0);
+      for (let y = 0; y < h; y++) {
+        const srcRow = (H - 1 - (y + y0)) * W + x0;
+        const dstRow = y * w;
+        for (let x = 0; x < w; x++) {
+          const px = (srcRow + x) * 4;
+          if (idPixels[px + 3] <= THRESHOLD) continue;
+          part[dstRow + x] = Math.round(idPixels[px] / ID_STEP);
+          depth[dstRow + x] = nearPixels[px];
+        }
       }
       // It stands on its spot by its body's middle.
-      const mid = body ? body.getWorldPosition(new THREE.Vector3()).x : (box.min.x + box.max.x) / 2;
+      const mid = body ? body.getWorldPosition(bodyPos).x : (box.min.x + box.max.x) / 2;
       results.push({ w, h, ppu, cx: (mid - left) * ppu - x0, part, depth });
     }
   } finally {

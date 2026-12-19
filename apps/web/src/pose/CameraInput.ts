@@ -58,6 +58,8 @@ export class CameraInput implements PoseSource {
   view: CameraInputView;
   /** The detail a game asked for (setDetail), for whichever camera is chosen now or later. */
   detail: PoseDetail | null = null;
+  lastWebcamCameras: CameraInfo[] | null = null;
+  cachedCameras: CameraInfo[] = [PHONE_CAMERA, NO_CAMERA];
   // In the iPhone/iPad app, a muted camera is iOS holding it for a call: wait for it to come back.
   // Its picture is turned upright the way the device is held (cameraTurner), so turning the device
   // carries on at the new size, as a phone camera does. It tracks as a browser does, strips, search
@@ -82,7 +84,12 @@ export class CameraInput implements PoseSource {
   get active() { return this.mode === 'webcam' ? this.webcam : this.mode === 'phone' ? this.phone : null; }
 
   compose(): CameraInputView {
-    const cameras = [...this.webcam.view.cameras, PHONE_CAMERA, NO_CAMERA];
+    const webcamCameras = this.webcam.view.cameras;
+    if (webcamCameras !== this.lastWebcamCameras) {
+      this.lastWebcamCameras = webcamCameras;
+      this.cachedCameras = [...webcamCameras, PHONE_CAMERA, NO_CAMERA];
+    }
+    const cameras = this.cachedCameras;
     if (this.mode === 'phone') return { ...this.phone.view, cameraId: PHONE_CAMERA.deviceId, cameras };
     const view: CameraInputView = { ...this.webcam.view, sourceKind: 'webcam', cameras, pairing: null, frame: null };
     // No camera: the webcam's settings (its model) with nothing running.

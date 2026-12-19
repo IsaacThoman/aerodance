@@ -49,36 +49,52 @@ const fragment = /* glsl */ `
     float n1 = tn.r * 0.7 + tf.g * 0.3;
     float n2 = tn.g * 0.6 + tf.b * 0.4;
 
-    // Limestone walls: vertical fluting, gentle strata, ochre and grey washes,
-    // dark wet streaks, moss on ledges and in sparse drapes. 'across' is a
-    // cheap wall-aligned horizontal axis.
-    float across = mix(P.x, P.z, abs(n.x) / (abs(n.x) + abs(n.z) + 1e-3));
-    float flute = tnoise(vec2(across * 0.35, P.y * 0.01)).r;
-    float flute2 = tnoise(vec2(across * 0.9 + 3.0, P.y * 0.02)).g;
-    float strata = 0.5 + 0.5 * sin(P.y * 0.42 + flute * 0.5);
-    vec3 rock = mix(vec3(0.68, 0.6, 0.46), vec3(0.66, 0.44, 0.25), smoothstep(-0.2, 0.6, tnoise(vec2(across * 0.04, P.y * 0.015 + 5.0)).b) * 0.6);
-    rock = mix(rock, vec3(0.46, 0.46, 0.44), smoothstep(0.2, 0.8, flute2) * 0.3);
-    rock *= 0.82 + 0.18 * strata;
-    rock *= 0.7 + 0.3 * smoothstep(-0.5, 0.5, flute);
-    float stain = smoothstep(0.3, 0.8, tnoise(vec2(across * 0.12 + 11.0, P.y * 0.003)).a);
-    rock *= 1.0 - 0.28 * stain;
-    float drape = smoothstep(0.4, 0.75, tnoise(vec2(across * 0.15 + 7.0, P.y * 0.006)).r);
-    float moss = max(smoothstep(0.55, 0.8, n.y), drape * 0.75);
-    rock = mix(rock, vec3(0.1, 0.32, 0.06), moss * 0.8);
-
+    vec3 albedo;
+  #if KIND == 3
+    float snow = smoothstep(95.0, 140.0, P.y + n1 * 30.0) * smoothstep(0.35, 0.6, n.y + n2 * 0.15);
+    vec3 far = mix(vec3(0.17, 0.26, 0.3), vec3(0.23, 0.38, 0.18), smoothstep(60.0, 10.0, P.y));
+    albedo = mix(far, vec3(0.92, 0.95, 1.0), snow);
+  #else
     vec3 grass = grassColor(P.xz, n1, n2);
+  #if KIND == 4
+    float flat_ = smoothstep(0.3, 0.6, n.y);
+  #else
     float flat_ = smoothstep(0.52, 0.78, n.y + n1 * 0.12);
-
   #if KIND == 2
     // Mesas: green rim + hanging gardens, darker toward the misty base.
     flat_ = max(flat_, smoothstep(0.93, 0.99, vRel) * 0.9);
     flat_ = max(flat_, smoothstep(0.24, 0.1, vRel) * smoothstep(0.2, 0.6, n.y + 0.4));
   #endif
+  #endif
 
-    vec3 albedo = mix(rock, grass, flat_);
+    vec3 rock = vec3(0.0);
+    if (flat_ < 0.999) {
+      // Limestone walls: vertical fluting, gentle strata, ochre and grey washes,
+      // dark wet streaks, moss on ledges and in sparse drapes. 'across' is a
+      // cheap wall-aligned horizontal axis.
+      float across = mix(P.x, P.z, abs(n.x) / (abs(n.x) + abs(n.z) + 1e-3));
+      float flute = tnoise(vec2(across * 0.35, P.y * 0.01)).r;
+      float flute2 = tnoise(vec2(across * 0.9 + 3.0, P.y * 0.02)).g;
+      float strata = 0.5 + 0.5 * sin(P.y * 0.42 + flute * 0.5);
+      rock = mix(vec3(0.68, 0.6, 0.46), vec3(0.66, 0.44, 0.25), smoothstep(-0.2, 0.6, tnoise(vec2(across * 0.04, P.y * 0.015 + 5.0)).b) * 0.6);
+      rock = mix(rock, vec3(0.46, 0.46, 0.44), smoothstep(0.2, 0.8, flute2) * 0.3);
+      rock *= 0.82 + 0.18 * strata;
+      rock *= 0.7 + 0.3 * smoothstep(-0.5, 0.5, flute);
+      float stain = smoothstep(0.3, 0.8, tnoise(vec2(across * 0.12 + 11.0, P.y * 0.003)).a);
+      rock *= 1.0 - 0.28 * stain;
+      float drape = smoothstep(0.4, 0.75, tnoise(vec2(across * 0.15 + 7.0, P.y * 0.006)).r);
+      float moss = max(smoothstep(0.55, 0.8, n.y), drape * 0.75);
+      rock = mix(rock, vec3(0.1, 0.32, 0.06), moss * 0.8);
+    }
+
   #if KIND == 0
     // Turf seen between the blades.
     albedo = mix(rock, mix(grass * 0.7, vec3(0.12, 0.3, 0.05), 0.3), flat_);
+  #elif KIND == 4
+    // Floating islands: rocky underside, grassy top.
+    albedo = mix(rock * vec3(0.95, 0.9, 0.85), grass, flat_);
+  #else
+    albedo = mix(rock, grass, flat_);
   #endif
 
   #if KIND == 1
@@ -88,16 +104,6 @@ const fragment = /* glsl */ `
     // Woodland patches darken the lower hills.
     albedo *= 1.0 - 0.3 * smoothstep(0.2, 0.6, tnoise(P.xz * 0.02 + 3.0).b);
   #endif
-
-  #if KIND == 3
-    float snow = smoothstep(95.0, 140.0, P.y + n1 * 30.0) * smoothstep(0.35, 0.6, n.y + n2 * 0.15);
-    vec3 far = mix(vec3(0.17, 0.26, 0.3), vec3(0.23, 0.38, 0.18), smoothstep(60.0, 10.0, P.y));
-    albedo = mix(far, vec3(0.92, 0.95, 1.0), snow);
-  #endif
-
-  #if KIND == 4
-    // Floating islands: rocky underside, grassy top.
-    albedo = mix(rock * vec3(0.95, 0.9, 0.85), grass, smoothstep(0.3, 0.6, n.y));
   #endif
 
     float ao = 1.0;

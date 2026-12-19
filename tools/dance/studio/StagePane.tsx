@@ -51,10 +51,12 @@ export default function StagePane({ dance, clock, mode, mirror, focus }: { dance
   const performances = useRef<(CharacterPose | null)[]>([]);
   // Calibrations change only with the poses' overall placement; recompute after edits settle.
   const [calibrations, setCalibrations] = useState(() => previewCalibrations(dance));
+  const calibratedFor = useRef(dance);
   const [bundle, setBundle] = useState<SongBundle | null>(null);
   const [compiling, setCompiling] = useState(false);
   useEffect(() => {
-    const timer = setTimeout(() => setCalibrations(previewCalibrations(dance)), 300);
+    if (calibratedFor.current === dance) return;
+    const timer = setTimeout(() => { calibratedFor.current = dance; setCalibrations(previewCalibrations(dance)); }, 300);
     return () => clearTimeout(timer);
   }, [dance]);
   useEffect(() => {

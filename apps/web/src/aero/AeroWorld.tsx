@@ -52,15 +52,17 @@ export default function AeroWorld({ speed = 1, fps, paused = false, onTelemetry,
     }
     shownRef.current = false;
     let world: AeroWorldHandle | null = null;
-    // Deferred one tick so StrictMode's mount/unmount/mount only builds the scene once.
-    const timer = setTimeout(() => {
+    const init = () => {
       world = createAeroWorld({
         renderer: gl, scene, camera, speed, hide, onTelemetry: (t) => teleRef.current?.(t), steer: (cam) => cameraPilot.fly?.(cam, scene),
       });
       worldRef.current = world;
-    }, 0);
+    };
+    // In DEV, defer one tick so StrictMode's mount/unmount/mount only builds the scene once.
+    const timer = import.meta.env.DEV ? setTimeout(init, 0) : null;
+    if (timer === null) init();
     return () => {
-      clearTimeout(timer);
+      if (timer !== null) clearTimeout(timer);
       world?.dispose();
       worldRef.current = null;
     };
@@ -79,7 +81,7 @@ export default function AeroWorld({ speed = 1, fps, paused = false, onTelemetry,
     quad.frustumCulled = false;
     const scene2 = new THREE.Scene();
     scene2.add(quad);
-    return { target, material, quad, scene: scene2, camera: new THREE.OrthographicCamera(-1, 1, 1, -1, -1, 1), interval: 1 / fps, due: Infinity, fresh: false };
+    return { target, material, quad, scene: scene2, camera: new THREE.OrthographicCamera(-1, 1, 1, -1, -1, 1), buf: new THREE.Vector2(), interval: 1 / fps, due: Infinity, fresh: false };
   }, [fps]);
   useEffect(() => () => {
     if (!cache) return;
@@ -96,7 +98,7 @@ export default function AeroWorld({ speed = 1, fps, paused = false, onTelemetry,
       world.render();
     } else {
       cache.due += delta;
-      const buf = gl.getDrawingBufferSize(new THREE.Vector2());
+      const buf = gl.getDrawingBufferSize(cache.buf);
       if (cache.target.width !== buf.x || cache.target.height !== buf.y) {
         cache.target.setSize(buf.x, buf.y);
         cache.fresh = false;

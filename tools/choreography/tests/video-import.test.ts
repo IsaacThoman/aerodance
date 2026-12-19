@@ -118,7 +118,8 @@ test('missing P1 is recovered without changing P2, file timing or primary video 
   assert.deepEqual(records.map(r => r.mediaTimeMs), [...sampleTimes(100)].map(t => t * 1000));
   assert.deepEqual(diagnostics.modes, ['IMAGE', 'IMAGE', 'VIDEO', 'VIDEO', 'VIDEO']);
   assert.equal(diagnostics.terminated, 5);
-  assert.equal(diagnostics.maxActive, 1);
+  assert.equal(diagnostics.maxPerWorker, 1);
+  assert.equal(diagnostics.maxActive, 3);
 });
 
 test('video takes use file timestamps, preserve absences and validate calibration and model provenance', () => {
@@ -164,12 +165,13 @@ test('explicit calibration survives independent snapshots, edits, offsets, undo 
   assert.deepEqual(compileProject(p, assets).tracks[0].calibration, expected);
 });
 
-interface Diagnostics { active: number; maxActive: number; terminated: number; modes: (PoseRunningMode | undefined)[]; }
-const newDiagnostics = (): Diagnostics => ({ active: 0, maxActive: 0, terminated: 0, modes: [] });
+interface Diagnostics { active: number; maxActive: number; maxPerWorker: number; terminated: number; modes: (PoseRunningMode | undefined)[]; }
+const newDiagnostics = (): Diagnostics => ({ active: 0, maxActive: 0, maxPerWorker: 0, terminated: 0, modes: [] });
 type FrameRequest = Extract<ImportWorkerRequest, { type: 'frame' }>;
 type ListenerArgs = ['message', MessageListener] | ['error', ErrorListener];
 class PoseWorker implements ImportWorker {
   diagnostics: Diagnostics;
+  workerActive = 0;
   sessionId?: string;
   listeners = new Set<MessageListener>();
   constructor(diagnostics: Diagnostics) { this.diagnostics = diagnostics; }
@@ -187,9 +189,12 @@ class PoseWorker implements ImportWorker {
       queueMicrotask(() => this.respond({ type: 'ready', sessionId: data.sessionId, delegate: 'CPU', fallback: '' }));
       this.sessionId = data.sessionId;
     } else if (data.type === 'frame') {
+      this.workerActive++;
+      this.diagnostics.maxPerWorker = Math.max(this.diagnostics.maxPerWorker, this.workerActive);
       this.diagnostics.active++; this.diagnostics.maxActive = Math.max(this.diagnostics.maxActive, this.diagnostics.active);
       const seq = data.seq, landmarks = this.landmarks(data);
       setTimeout(() => {
+        this.workerActive--;
         this.diagnostics.active--;
         this.respond({ type: 'result', sessionId: this.sessionId, seq, landmarks, inferenceMs: 0 });
       }, seq % 2 ? 8 : 1);
@@ -304,7 +309,7 @@ test('video processing awaits inference, skips duplicate decoded frames and retr
   });
   const calibration = await job.calibrate();
   await job.process('fixture.webm');
-  assert.equal(diagnostics.maxActive, 1); assert.deepEqual(diagnostics.modes, ['IMAGE', 'VIDEO', 'VIDEO', 'VIDEO']);
+  assert.equal(diagnostics.maxPerWorker, 1); assert.equal(diagnostics.maxActive, 3); assert.deepEqual(diagnostics.modes, ['IMAGE', 'VIDEO', 'VIDEO', 'VIDEO']);
   const batches = calls.filter(c => c.url.includes('/batches'));
   assert.equal(batches.length, 2); assert.deepEqual(batches[0].body, batches[1].body);
   const records = uploadedRecords(calls)[1];
@@ -371,7 +376,8 @@ test('decoded frames are processed in order, prefetched during inference and rel
   // The following frame is already decoding when each frame's pixels are read.
   assert.deepEqual(bitmaps.filter((_,i) => i%3===0).slice(0, -1).map(b => b.pulled), records.slice(0, -1).map(r => order.indexOf(r.mediaTimeMs) + 2));
   assert.equal(bitmaps.length,records.length*3, 'each source frame feeds all three continuous trackers');
-  assert.equal(diagnostics.maxActive, 1);
+  assert.equal(diagnostics.maxPerWorker, 1);
+  assert.equal(diagnostics.maxActive, 3);
   assert.equal(state.returned, true);
 });
 

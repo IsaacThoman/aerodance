@@ -57,12 +57,29 @@ export function clearTimer(id?: number) { if (id !== undefined) timers.delete(id
 /** The host's timer wake-up: runs every timer that is due. */
 export function runTimers() {
   wakeAt = Infinity;
+  if (timers.size === 0) return;
   const now = N.now();
-  const due = [...timers.values()].filter((t) => t.at <= now).sort((a, b) => a.at - b.at || a.id - b.id);
-  for (const t of due) {
-    if (!timers.has(t.id)) continue;
-    if (t.every >= 0) t.at = now + t.every; else timers.delete(t.id);
-    try { t.fn(...t.args); } catch (e) { reportError(e); }
+  let single: Timer | null = null;
+  let due: Timer[] | null = null;
+  for (const t of timers.values()) {
+    if (t.at > now) continue;
+    if (!single) single = t;
+    else {
+      if (!due) due = [single];
+      due.push(t);
+    }
+  }
+  if (due) {
+    due.sort((a, b) => a.at - b.at || a.id - b.id);
+    for (let i = 0; i < due.length; i++) {
+      const t = due[i];
+      if (!timers.has(t.id)) continue;
+      if (t.every >= 0) t.at = now + t.every; else timers.delete(t.id);
+      try { if (t.args.length) t.fn(...t.args); else t.fn(); } catch (e) { reportError(e); }
+    }
+  } else if (single) {
+    if (single.every >= 0) single.at = now + single.every; else timers.delete(single.id);
+    try { if (single.args.length) single.fn(...single.args); else single.fn(); } catch (e) { reportError(e); }
   }
   schedule();
 }
@@ -143,6 +160,8 @@ export class TextDecoderShim {
 }
 
 const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const B64_DEC = new Int8Array(128).fill(-1);
+for (let i = 0; i < B64.length; i++) B64_DEC[B64.charCodeAt(i)] = i;
 export function btoaShim(s: string) {
   let out = '';
   for (let i = 0; i < s.length; i += 3) {
@@ -154,12 +173,17 @@ export function btoaShim(s: string) {
 }
 export function atobShim(s: string) {
   s = s.replace(/[^A-Za-z0-9+/]/g, '');
+  const len = s.length;
   let out = '';
-  for (let i = 0; i < s.length; i += 4) {
-    const n = (B64.indexOf(s[i]) << 18) | (B64.indexOf(s[i + 1]) << 12) | ((B64.indexOf(s[i + 2]) & 63) << 6) | (B64.indexOf(s[i + 3]) & 63);
+  for (let i = 0; i < len; i += 4) {
+    const a = B64_DEC[s.charCodeAt(i)];
+    const b = i + 1 < len ? B64_DEC[s.charCodeAt(i + 1)] : 0;
+    const c = i + 2 < len ? B64_DEC[s.charCodeAt(i + 2)] : 0;
+    const d = i + 3 < len ? B64_DEC[s.charCodeAt(i + 3)] : 0;
+    const n = (a << 18) | (b << 12) | (c << 6) | d;
     out += String.fromCharCode((n >> 16) & 255);
-    if (i + 2 < s.length) out += String.fromCharCode((n >> 8) & 255);
-    if (i + 3 < s.length) out += String.fromCharCode(n & 255);
+    if (i + 2 < len) out += String.fromCharCode((n >> 8) & 255);
+    if (i + 3 < len) out += String.fromCharCode(n & 255);
   }
   return out;
 }

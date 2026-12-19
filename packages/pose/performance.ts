@@ -1,6 +1,6 @@
 // Authored character motion, independent of the human pose used by the scorer.
 // Coordinates are model units before the coach's mirror: x right, y up, z toward the camera.
-import { evaluate } from './curves.ts';
+import { createCurveSampler } from './curves.ts';
 import type { CurveKey, Ease, Interp } from './curves.ts';
 
 export type Triple = [number, number, number];
@@ -75,15 +75,26 @@ export function validatePerformance(value: unknown, dancers: number): Performanc
 }
 /** Build once after an edit; seeking and playback use the same curves. Outside a clip, return null. */
 export function createPerformanceSampler(clips: readonly PerformanceClip[]) {
-  const compiled = clips.map(clip => ({ clip, curves: clip.keys.map(k => ({ t: k.t, interp: k.interp, ease: k.ease,
-    v: [...PERFORMANCE_VECTORS.flatMap(c => k.pose[c]), ...PERFORMANCE_SCALES.map(c => k.pose[c])] } satisfies CurveKey)) }));
+  const compiled = clips.map(clip => ({
+    startMs: clip.startMs, endMs: clip.endMs,
+    sample: createCurveSampler(clip.keys.map(k => ({ t: k.t, interp: k.interp, ease: k.ease,
+      v: [...PERFORMANCE_VECTORS.flatMap(c => k.pose[c]), ...PERFORMANCE_SCALES.map(c => k.pose[c])] } satisfies CurveKey))),
+  }));
+  const out = new Array<number>(PERFORMANCE_VECTORS.length * 3 + PERFORMANCE_SCALES.length);
   return (t: number): CharacterPose | null => {
-    const found = compiled.findLast(({ clip }) => t >= clip.startMs && t <= clip.endMs);
-    if (!found) return null;
-    const v = evaluate(found.curves, t), pose = {} as CharacterPose;
-    let i = 0;
-    for (const c of PERFORMANCE_VECTORS) { pose[c] = v.slice(i, i + 3) as Triple; i += 3; }
-    for (const c of PERFORMANCE_SCALES) pose[c] = v[i++];
-    return pose;
+    let lo = 0, hi = compiled.length - 1, idx = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (compiled[mid].startMs <= t) { idx = mid; lo = mid + 1; } else hi = mid - 1;
+    }
+    if (idx < 0 || t > compiled[idx].endMs) return null;
+    const v = compiled[idx].sample(t, out);
+    return {
+      body: [v[0], v[1], v[2]], bodyRotation: [v[3], v[4], v[5]], bodyScale: [v[6], v[7], v[8]],
+      head: [v[9], v[10], v[11]], headRotation: [v[12], v[13], v[14]],
+      leftHand: [v[15], v[16], v[17]], rightHand: [v[18], v[19], v[20]],
+      leftFoot: [v[21], v[22], v[23]], rightFoot: [v[24], v[25], v[26]],
+      headScale: v[27], handScale: v[28], footScale: v[29],
+    };
   };
 }

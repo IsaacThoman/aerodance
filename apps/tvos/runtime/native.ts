@@ -5,6 +5,7 @@ export const Q = {
   getParameter: 1, getError: 2, shaderParameter: 3, shaderInfoLog: 4, programInfo: 5, readPixels: 6,
   getBufferSubData: 7, getImageData: 8, checkFramebufferStatus: 9, isEnabled: 10, finish: 11,
   internalformatParameter: 12, texParameter: 13, glInfo: 14, frameStats: 15, shaderSource: 16, toBlob: 17,
+  completionStatus: 18,
 } as const;
 
 export interface Native {

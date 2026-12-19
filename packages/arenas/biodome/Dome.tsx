@@ -68,15 +68,31 @@ function buildDome() {
     }
   });
 
+  // Only the ~4% of outer struts and nodes crossing the sun's [-11, 11] shadow frustum can cast
+  // shadows onto the deck/table; split them so the shadow pass skips the other ~96% (~33k tris).
+  const shadowCam = new THREE.OrthographicCamera(-12.5, 12.5, 12.5, -12.5, 20, 160);
+  shadowCam.position.copy(SUN_DIR).multiplyScalar(90);
+  shadowCam.lookAt(0, 0, 0);
+  shadowCam.updateMatrixWorld();
+  const shadowFrustum = new THREE.Frustum().setFromProjectionMatrix(
+    new THREE.Matrix4().multiplyMatrices(shadowCam.projectionMatrix, shadowCam.matrixWorldInverse),
+  );
+  const midPt = new THREE.Vector3();
+
   // The tubes: the outer hexagons (edges of the dual), the inner triangles, and a node at each
   // outer joint.
+  const outerShadow: THREE.BufferGeometry[] = [];
   const outer: THREE.BufferGeometry[] = [];
   const inner: THREE.BufferGeometry[] = [];
   for (const fs of edges.values()) {
     if (fs.length < 2) continue;
     const p = world(centroids[fs[0]]);
     const q = world(centroids[fs[1]]);
-    if (Math.max(p.y, q.y) > low) outer.push(limb(p, q, OUTER_TUBE, OUTER_TUBE, 6));
+    if (Math.max(p.y, q.y) > low) {
+      midPt.addVectors(p, q).multiplyScalar(0.5);
+      const inShadow = shadowFrustum.containsPoint(p) || shadowFrustum.containsPoint(q) || shadowFrustum.containsPoint(midPt);
+      (inShadow ? outerShadow : outer).push(limb(p, q, OUTER_TUBE, OUTER_TUBE, 6));
+    }
     // The inner layer: the same hexagons a little further in, in thinner tube.
     const pi = world(centroids[fs[0]], R - INNER_DEPTH);
     const qi = world(centroids[fs[1]], R - INNER_DEPTH);
@@ -86,7 +102,7 @@ function buildDome() {
   for (const c of centroids) {
     const p = world(c);
     if (p.y < low) continue;
-    outer.push(new THREE.IcosahedronGeometry(NODE, 0).translate(p.x, p.y, p.z));
+    (shadowFrustum.containsPoint(p) ? outerShadow : outer).push(new THREE.IcosahedronGeometry(NODE, 0).translate(p.x, p.y, p.z));
     const q = world(c, R - INNER_DEPTH);
     inner.push(limb(p, q, INNER_TUBE * 1.1, INNER_TUBE * 1.1, 5));
     inner.push(new THREE.IcosahedronGeometry(INNER_TUBE * 2.2, 0).translate(q.x, q.y, q.z));
@@ -145,7 +161,7 @@ function buildDome() {
   panes.setAttribute('normal', new THREE.Float32BufferAttribute(normal, 3));
   panes.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
   panes.computeBoundingSphere();
-  return { outer: merge(outer), inner: merge(inner), panes };
+  return { outerShadow: merge(outerShadow), outer: merge(outer), inner: merge(inner), panes };
 }
 
 const paneVertex = /* glsl */ `
@@ -267,7 +283,8 @@ export function Dome() {
       <SkyDome top="#2a80dc" horizon="#c6ecff" bottom="#d8f2ff" exponent={0.5} sunDirection={SUN_DIR.toArray()} sunColor="#fff0cf" sunDisc={9} sunGlow={1.3} sunSize={1.4} />
       <CloudField count={34} center={[0, 170, 0]} area={[1700, 1700]} heightJitter={45} size={[150, 320]} speed={2.2} seed={9} shade="#a9c6e6" fogColor="#d6f0ff" fogNear={400} fogFar={1600} />
       <Hills />
-      <mesh geometry={parts.outer} material={materials.outer} castShadow />
+      <mesh geometry={parts.outerShadow} material={materials.outer} castShadow />
+      <mesh geometry={parts.outer} material={materials.outer} />
       <mesh geometry={parts.inner} material={materials.inner} />
       <mesh geometry={parts.panes} material={materials.panes} renderOrder={30} />
     </>

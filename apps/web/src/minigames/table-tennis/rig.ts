@@ -118,7 +118,8 @@ export const heldPose = (side: Side, wrist: Vec3): HandPose => ({
 });
 
 const vec = (a: number[]): Vec3 => ({ x: a[0], y: a[1], z: a[2] });
-const arr = (a: Vec3) => [a.x, a.y, a.z];
+const _arr: [number, number, number] = [0, 0, 0];
+const arr = (a: Vec3): readonly [number, number, number] => { _arr[0] = a.x; _arr[1] = a.y; _arr[2] = a.z; return _arr; };
 
 /** The one-euro filters (minCutoff Hz, beta) each hand's wrist, dir and across go through (oneEuro.ts). */
 export const HAND_FILTERS = { wrist: [1.2, 3], dir: [1, 1.2], across: [1, 1.2] } as const satisfies Record<string, readonly [number, number]>;

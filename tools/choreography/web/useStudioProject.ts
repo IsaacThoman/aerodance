@@ -1,6 +1,6 @@
 import { useCallback, useRef, useState } from "react";
 import { copy } from "../../../packages/pose/choreography.ts";
-import { addTake, trackDataIds, validateProject, validateTake, validateTrackData } from "../core.ts";
+import { addTake, trackDataIds, validateProject } from "../core.ts";
 import type { ProjectMetadata, ProjectSummary, ProjectV3, StudioAssets, Take, TrackData } from "../core.ts";
 import { errorMessage, projectSummaries, request, workspace } from "./api.ts";
 import type { AudioTransport } from "./audio.ts";
@@ -116,20 +116,22 @@ export function useStudioProject(transport: AudioTransport) {
   }, [install, refresh]);
   /** Loads a validated project's takes, track snapshots and audio, then shows it. */
   const load = useCallback(async (p: ProjectV3) => {
-    const entries = await Promise.all(
-      p.takes.map(async (t): Promise<[string, Take | TrackData]> => [
-        t.takeId,
-        validateTake(await request(`/api/projects/${p.projectId}/takes/${t.takeId}`)),
-      ]),
-    );
-    const trackEntries = await Promise.all(
-      trackDataIds(p).map(async (dataId): Promise<[string, Take | TrackData]> => [
-        dataId,
-        validateTrackData(await request(`/api/projects/${p.projectId}/tracks/${dataId}`)),
-      ]),
-    );
-    entries.push(...trackEntries);
-    persistedTracks.current = new Set(trackDataIds(p));
+    const ids = trackDataIds(p);
+    const [takeEntries, trackEntries] = await Promise.all([
+      Promise.all(
+        p.takes.map(async (t): Promise<[string, Take | TrackData]> => [
+          t.takeId,
+          await workspace.take(p.projectId, t),
+        ]),
+      ),
+      Promise.all(
+        ids.map(async (dataId): Promise<[string, Take | TrackData]> => [
+          dataId,
+          await workspace.track(p.projectId, dataId),
+        ]),
+      ),
+    ]);
+    persistedTracks.current = new Set(ids);
     if (p.audio) {
       const audio = await workspace.audio(p.projectId);
       const decoded = await transport.load(await audio.arrayBuffer());
@@ -139,7 +141,7 @@ export function useStudioProject(transport: AudioTransport) {
       setPeaks([]);
     }
     install(p);
-    setTakes(new Map(entries));
+    setTakes(new Map([...takeEntries, ...trackEntries]));
   }, [install, transport]);
   /** Applies a track edit that may add snapshots to the assets. */
   const modifyTracks = (fn: TrackEdit) => {

@@ -15,7 +15,8 @@ export interface LoadBundleOptions { signal?: AbortSignal; fetcher?: Fetcher; sc
 
 const MAX_FILE_BYTES = 128 * 1024 * 1024;
 export const MAX_BUNDLE_BYTES = 192 * 1024 * 1024;
-const decode = (bytes: Uint8Array): unknown => JSON.parse(new TextDecoder('utf-8', { fatal:true }).decode(bytes));
+const utf8 = new TextDecoder('utf-8', { fatal: true });
+const decode = (bytes: Uint8Array): unknown => JSON.parse(utf8.decode(bytes));
 function assertChecksums(checksums: unknown): asserts checksums is Omit<ChecksumManifest, 'files'> & { files: unknown[] } {
   if (!isObject(checksums) || checksums.schema !== 'aerodance.checksums' || checksums.schemaVersion !== 1 || !isArray(checksums.files)) throw Error('Unsupported checksums manifest');
 }
@@ -41,6 +42,9 @@ async function readBytes(url: URL, signal: AbortSignal | undefined, fetcher: Fet
     }
   } catch (error) { await reader.cancel(); throw error; }
   finally { reader.releaseLock(); }
+  if (chunks.length === 1 && chunks[0].byteOffset === 0 && chunks[0].byteLength === chunks[0].buffer.byteLength) {
+    return chunks[0] as Uint8Array<ArrayBuffer>;
+  }
   const bytes = new Uint8Array(length); let offset = 0;
   for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
   return bytes;
@@ -56,11 +60,19 @@ export async function loadSongBundle(entry: CatalogSong, catalogUrl: string | UR
     return url;
   };
   songUrl.searchParams.set('revision', String(entry.bundleRevision));
+  // Fetch song.json and checksums.json concurrently (saving one RTT), while preserving song.json error precedence.
+  const checksumsPromise = readBytes(assetUrl('checksums.json'), signal, fetcher, 1024 * 1024).then(
+    (bytes) => ({ ok: true as const, bytes }),
+    (error: unknown) => ({ ok: false as const, error }),
+  );
   const songBytes = await readBytes(songUrl, signal, fetcher, 1024 * 1024);
-  if (entry.sha256 && await sha256(songBytes) !== entry.sha256) throw Error('Catalog song hash mismatch');
+  const songHash = await sha256(songBytes);
+  if (entry.sha256 && songHash !== entry.sha256) throw Error('Catalog song hash mismatch');
   const song = validateSong(decode(songBytes));
   if (song.songId !== entry.id || song.bundleRevision !== entry.bundleRevision) throw Error('Catalog song identity/revision mismatch');
-  const checksums = decode(await readBytes(assetUrl('checksums.json'), signal, fetcher, 1024 * 1024));
+  const checksumsResult = await checksumsPromise;
+  if (!checksumsResult.ok) throw checksumsResult.error;
+  const checksums = decode(checksumsResult.bytes);
   assertChecksums(checksums);
   const files = new Map<string, ChecksumEntry>(); let total = 0;
   for (const file of checksums.files) {
@@ -72,14 +84,14 @@ export async function loadSongBundle(entry: CatalogSong, catalogUrl: string | UR
   const songPath = songUrl.pathname.slice(root.pathname.length);
   const required = [songPath, song.audio.path, song.choreography.path, ...(song.performance ? [song.performance.path] : []), ...(song.cover ? [song.cover.path] : [])];
   if (new Set(required).size !== required.length || required.some(p => !files.has(p))) throw Error('Missing or conflicting bundle checksums');
-  async function verified(path: string, bytes?: Uint8Array<ArrayBuffer>) {
+  async function verified(path: string, bytes?: Uint8Array<ArrayBuffer>, precomputedHash?: string) {
     const file = files.get(path);
     if (!file) throw Error(`Missing bundle checksum: ${path}`);
     bytes ??= await readBytes(assetUrl(path), signal, fetcher, file.bytes);
-    if (bytes.byteLength !== file.bytes || await sha256(bytes) !== file.sha256) throw Error(`Song integrity check failed: ${path}`);
+    if (bytes.byteLength !== file.bytes || (precomputedHash ?? await sha256(bytes)) !== file.sha256) throw Error(`Song integrity check failed: ${path}`);
     return bytes;
   }
-  await verified(songPath, songBytes);
+  await verified(songPath, songBytes, songHash);
   const [choreographyBytes, audioBytes, coverBytes, performanceBytes] = await Promise.all([
     verified(song.choreography.path), verified(song.audio.path),
     song.cover ? verified(song.cover.path) : undefined,

@@ -5,7 +5,7 @@ import { shaderMaterial } from '../../stages/shared/glsl.ts';
 import { makeRandom } from '../../stages/shared/random.ts';
 import { DOME, FLOOR_Y } from './layout.ts';
 import { LIGHT, fbm3, fill, fx, limb, merge, valueNoise3 } from './shading.ts';
-import { RIVER, TREES, crownBlobs, fromCentre, riverDistance, type Tree } from './trees.ts';
+import { RIVER, crownBlobs, fromCentre, getTrees, riverDistance, type Tree } from './trees.ts';
 
 // The rainforest round and below the deck: broad, bulging crowns of glossy leaves packed into a
 // canopy, pale smooth trunks rising out of a misty floor, and a river winding across it from
@@ -248,7 +248,7 @@ function trunk(t: Tree, parts: THREE.BufferGeometry[]) {
 function buildTrees(): THREE.BufferGeometry[] {
   const SECTORS = 8;
   const groups: THREE.BufferGeometry[][] = Array.from({ length: SECTORS + 1 }, () => []);
-  for (const t of TREES) {
+  for (const t of getTrees()) {
     const group = near(t) ? SECTORS : Math.floor(((Math.atan2(t.x, t.z) / (Math.PI * 2) + 1) % 1) * SECTORS);
     crown(t, groups[group]);
     trunk(t, groups[group]);

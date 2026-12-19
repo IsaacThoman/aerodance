@@ -60,22 +60,27 @@ function Halo({ color, intensity }: GlowProps) {
   useEffect(() => () => material.dispose(), [material]);
   useFrame((s) => {
     const k = intensity.current;
+    const visible = k > 0.01;
+    if (glow.current) glow.current.visible = visible;
+    if (ring.current) {
+      ring.current.visible = visible;
+      if (visible) {
+        ring.current.scale.setScalar(0.6 + 0.4 * k);
+        ring.current.material.opacity = k;
+      }
+    }
+    if (!visible) return;
     material.uniforms.uK.value = k;
     material.uniforms.uTime.value = s.clock.elapsedTime;
-    if (ring.current) {
-      ring.current.scale.setScalar(0.6 + 0.4 * k);
-      ring.current.material.opacity = k;
-    }
-    if (glow.current) glow.current.visible = k > 0.01;
   });
   // Drawn before the dancers (render order 0): their glass writes no depth, so a halo drawn after
   // them would glow over their feet and they'd look like they stand behind it.
   return (
     <group position={[0, 0.02, 0]}>
-      <mesh ref={glow} rotation={[-Math.PI / 2, 0, 0]} material={material} renderOrder={-2}>
+      <mesh ref={glow} visible={false} rotation={[-Math.PI / 2, 0, 0]} material={material} renderOrder={-2}>
         <planeGeometry args={[3.6, 3.6]} />
       </mesh>
-      <mesh ref={ring} rotation={[Math.PI / 2, 0, 0]} renderOrder={-1}>
+      <mesh ref={ring} visible={false} rotation={[Math.PI / 2, 0, 0]} renderOrder={-1}>
         <torusGeometry args={[1.25, 0.05, 10, 96]} />
         <meshBasicMaterial color={color} transparent opacity={0} toneMapped={false} />
       </mesh>
@@ -84,6 +89,7 @@ function Halo({ color, intensity }: GlowProps) {
 }
 
 function LightColumn({ color, intensity }: GlowProps) {
+  const mesh = useRef<THREE.Mesh>(null);
   const material = useMemo(() => new THREE.ShaderMaterial({
     transparent: true,
     depthWrite: false,
@@ -95,9 +101,14 @@ function LightColumn({ color, intensity }: GlowProps) {
     fragmentShader: 'uniform vec3 uColor; uniform float uK; varying float vY; varying vec3 vN; varying vec3 vV; void main() { float edge = pow(abs(dot(normalize(vN), normalize(-vV))), 1.4); gl_FragColor = vec4(uColor * edge * (1.0 - vY) * 0.24 * uK, 1.0); }',
   }), [color]);
   useEffect(() => () => material.dispose(), [material]);
-  useFrame(() => { material.uniforms.uK.value = intensity.current; });
+  useFrame(() => {
+    const k = intensity.current;
+    const visible = k > 0.001;
+    if (mesh.current) mesh.current.visible = visible;
+    if (visible) material.uniforms.uK.value = k;
+  });
   return (
-    <mesh material={material} position={[0, 6, 0]} renderOrder={5}>
+    <mesh ref={mesh} visible={false} material={material} position={[0, 6, 0]} renderOrder={5}>
       <cylinderGeometry args={[1.5, 1.1, 12, 40, 1, true]} />
     </mesh>
   );
@@ -122,6 +133,7 @@ function Confetti({ colors, show }: { colors: readonly string[]; show: RefObject
   useEffect(() => {
     const m = mesh.current;
     if (!m) return;
+    m.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     const c = new THREE.Color();
     for (let i = 0; i < CONFETTI; i++) m.setColorAt(i, c.set(colors[i % colors.length]));
     if (m.instanceColor) m.instanceColor.needsUpdate = true;
@@ -131,7 +143,13 @@ function Confetti({ colors, show }: { colors: readonly string[]; show: RefObject
     if (!m) return;
     const s = show.current;
     const t = timeline(s, performance.now() / 1000).t - REVEAL;
-    pieces.forEach((p, i) => {
+    if (t < 0) {
+      m.visible = false;
+      return;
+    }
+    m.visible = true;
+    for (let i = 0; i < pieces.length; i++) {
+      const p = pieces[i];
       const age = t - p.delay * 0.4;
       // Falls from above after the reveal, then keeps drifting down on a loop.
       const fall = age < 0 ? -100 : (age * p.v) % 14;
@@ -140,10 +158,10 @@ function Confetti({ colors, show }: { colors: readonly string[]; show: RefObject
       dummy.scale.setScalar(age < 0 ? 0 : 1);
       dummy.updateMatrix();
       m.setMatrixAt(i, dummy.matrix);
-    });
+    }
     m.instanceMatrix.needsUpdate = true;
   });
-  return <instancedMesh ref={mesh} args={[geometry, material, CONFETTI]} frustumCulled={false} />;
+  return <instancedMesh ref={mesh} visible={false} args={[geometry, material, CONFETTI]} frustumCulled={false} />;
 }
 
 interface SeatDancerProps {
@@ -202,61 +220,102 @@ export interface ResultsDancersProps {
 
 const lerp = (a: number, b: number, k: number) => a + (b - a) * k;
 
+interface SeatPlan {
+  startX: number;
+  startScale: number;
+  endX: number;
+  endZ: number;
+  endScale: number;
+  stays: boolean;
+}
+interface ResultsPlan {
+  show: ResultsShow;
+  count: number;
+  spacing: number;
+  seats: SeatPlan[];
+  stayCount: number;
+  featuredSeat: number;
+}
+
+function buildResultsPlan(s: ResultsShow, count: number, spacing: number): ResultsPlan {
+  const solo = count === 1;
+  // Who stays on stage: the solo dancer, the winner, or everyone tied for first.
+  const stays = solo ? [0] : s.winner !== null ? [s.winner] : s.leaders;
+  const seats: SeatPlan[] = Array.from({ length: count }, (_, seat) => {
+    const spot = dancerSpot(seat, count, spacing);
+    const place = stays.indexOf(seat);
+    if (place >= 0) {
+      // To centre stage (side by side when tied), at full size.
+      const end = dancerSpot(place, stays.length, spacing);
+      return {
+        startX: spot.x,
+        startScale: spot.scale,
+        endX: end.x,
+        endZ: stays.length === 1 ? (solo ? 0.6 : 0.8) : 0,
+        endScale: end.scale,
+        stays: true,
+      };
+    }
+    // Steps back as it fades away.
+    return {
+      startX: spot.x,
+      startScale: spot.scale,
+      endX: spot.x,
+      endZ: -1.6,
+      endScale: spot.scale * 0.85,
+      stays: false,
+    };
+  });
+  return { show: s, count, spacing, seats, stayCount: stays.length, featuredSeat: stays.length === 1 ? stays[0] : -1 };
+}
+
 export default function ResultsDancers({ motion, playback, show, floor, accent, live = null }: ResultsDancersProps) {
   const { position = [0, 0, 0], rotationY = 0, spacing = 4, scale = 1 } = floor;
   const s0 = show.current;
   const count = s0.results.length;
   const solo = count === 1;
-  const seats = Array.from({ length: count }, (_, i) => i);
+  const seats = useMemo(() => Array.from({ length: count }, (_, i) => i), [count]);
   const groups = useMemo(() => Array.from({ length: count }, () => createRef<THREE.Group>()), [count]);
   const halo = useMemo((): RefObject<number>[] => Array.from({ length: count }, () => ({ current: 0 })), [count]);
   const opacity = useMemo((): RefObject<number>[] => Array.from({ length: count }, () => ({ current: 1 })), [count]);
   const tracking = useMemo((): RefObject<boolean>[] => Array.from({ length: count }, () => ({ current: false })), [count]);
   const column = useRef(0);
   const feet = useMemo(() => new THREE.Vector3(), []);
+  const planRef = useRef<ResultsPlan | null>(null);
   const winColor = s0.winner === null ? GOLD : PLAYERS[s0.winner % PLAYERS.length].color;
   const confettiColors = useMemo(() => (s0.winner === null ? [GOLD, '#ffffff', accent[0]] : [PLAYERS[s0.winner % PLAYERS.length].color, PLAYERS[s0.winner % PLAYERS.length].light, '#ffffff', accent[0], GOLD]), [s0.winner, accent]);
   useEffect(() => () => { resultsTag.visible = false; }, []);
 
   useFrame(({ camera }) => {
     const s = show.current;
+    let plan = planRef.current;
+    if (!plan || plan.show !== s || plan.count !== count || plan.spacing !== spacing) {
+      plan = buildResultsPlan(s, count, spacing);
+      planRef.current = plan;
+    }
     // k: the walk to the result spots (slow, eased at both ends); glow: halo and column fade-in.
     const { t, reveal, step: k } = timeline(s, performance.now() / 1000);
     const glow = easeOut(reveal);
-    // Who stays on stage: the solo dancer, the winner, or everyone tied for first.
-    const stays = solo ? [0] : s.winner !== null ? [s.winner] : s.leaders;
-    seats.forEach((seat) => {
+    for (let seat = 0; seat < count; seat++) {
       const g = groups[seat].current;
-      if (!g) return;
-      const spot = dancerSpot(seat, count, spacing);
-      const place = stays.indexOf(seat);
-      let x = spot.x;
-      let z;
-      let sc;
-      if (place >= 0) {
-        // To centre stage (side by side when tied), at full size.
-        const end = dancerSpot(place, stays.length, spacing);
-        x = lerp(spot.x, end.x, k);
-        z = (stays.length === 1 ? (solo ? 0.6 : 0.8) : 0) * k;
-        sc = lerp(spot.scale, end.scale, k);
-      } else {
-        // Steps back as it fades away.
-        z = -1.6 * k;
-        sc = spot.scale * (1 - 0.15 * k);
-      }
-      g.position.set(x, 0, z);
-      g.scale.setScalar(sc);
-      opacity[seat].current = place >= 0 ? 1 : 1 - glow;
-      g.visible = opacity[seat].current > 0.001;
-      tracking[seat].current = place >= 0 && t >= REVEAL;
-      halo[seat].current = place >= 0 ? glow : 0;
-    });
-    column.current = (stays.length === 1 ? 1 : 0) * glow;
+      if (!g) continue;
+      const info = plan.seats[seat];
+      g.position.set(lerp(info.startX, info.endX, k), 0, info.endZ * k);
+      g.scale.setScalar(lerp(info.startScale, info.endScale, k));
+      const op = info.stays ? 1 : 1 - glow;
+      opacity[seat].current = op;
+      g.visible = op > 0.001;
+      tracking[seat].current = info.stays && t >= REVEAL;
+      halo[seat].current = info.stays ? glow : 0;
+    }
+    column.current = (plan.stayCount === 1 ? 1 : 0) * glow;
     // Where the featured dancer's feet are on screen, for their name under them.
-    const featured = stays.length === 1 ? groups[stays[0]].current : null;
+    const featured = plan.featuredSeat >= 0 ? groups[plan.featuredSeat].current : null;
     if (featured) {
       feet.setFromMatrixPosition(featured.matrixWorld).project(camera);
-      Object.assign(resultsTag, { x: (feet.x + 1) / 2, y: (1 - feet.y) / 2, visible: true });
+      resultsTag.x = (feet.x + 1) / 2;
+      resultsTag.y = (1 - feet.y) / 2;
+      resultsTag.visible = true;
     } else resultsTag.visible = false;
   });
 

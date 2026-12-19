@@ -1,30 +1,20 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Canvas } from '@react-three/fiber';
 import PhoneScreen from './PhoneScreen.tsx';
 import { PhoneLink, linkCode } from './PhoneLink.ts';
-import { phoneDesign, phoneLayout } from './layout.ts';
-import { Background, PhoneRenderResolution } from './pageCanvas.tsx';
+import { phoneBuffer, phoneDesign, phoneLayout } from './layout.ts';
+import type { WebcamView } from '../../../../packages/pose/browser/WebcamPoseSource.ts';
 
-/*
- * A phone as the game's camera: open /pair/#<code> (the game's QR code) or type the code.
- * The phone tracks the players itself and sends the game only their poses (PhoneLink).
- *
- * The whole page is one canvas like the game's: a plain background and the in-engine UI
- * (PhoneScreen). Like the game's fixed 640x480, the buffer is low resolution whatever the
- * screen: at most 640 pixels along its long side, in the screen's own shape, stretched to fill
- * it with chunky pixels. The frame loop keeps running while dimmed: the camera's frames are
- * timed by requestVideoFrameCallback, which a page that stops rendering stops too.
- *
- * The one piece of page over the canvas is the camera list: an invisible <select> on the
- * camera button, so a tap opens the phone's own picker.
- */
+function cameraControlsKey(v: WebcamView) {
+  return `${v.status}|${v.cameraId ?? ''}|${v.facing}|${v.cameras.map((c) => `${c.deviceId}:${c.label}`).join(',')}`;
+}
 
 export default function PhoneApp() {
   const [link] = useState(() => new PhoneLink());
   const [view, setView] = useState(link.view);
-  const [camera, setCamera] = useState(link.camera.view);
+  const [, setCameraKey] = useState(() => cameraControlsKey(link.camera.view));
   const [dim, setDim] = useState(false);
   const frame = useRef<HTMLDivElement>(null);
+  const [canvas, setCanvas] = useState<HTMLCanvasElement | null>(null);
   const list = useRef<HTMLSelectElement>(null);
   const [size, setSize] = useState({ w: 0, h: 0 });
 
@@ -40,7 +30,11 @@ export default function PhoneApp() {
 
   useEffect(() => {
     const offView = link.subscribe(setView);
-    const offCamera = link.camera.subscribe(setCamera);
+    // Only re-render PhoneApp when fields its <select> depends on change, not on every 30 Hz poseHz message.
+    const offCamera = link.camera.subscribe((next) => {
+      const k = cameraControlsKey(next);
+      setCameraKey((prev) => (prev === k ? prev : k));
+    });
     const join = () => { const code = linkCode(new URL(location.href)); if (code && code !== link.view.code) void link.join(code); };
     join();
     // Back on screen: the camera (stopped while hidden) starts again.
@@ -75,15 +69,22 @@ export default function PhoneApp() {
   };
   // The camera button, from design units to the page's.
   const design = phoneDesign(size.w || 1, size.h || 1);
+  const buf = phoneBuffer(size.w || 1, size.h || 1);
   const button = phoneLayout(design).camera;
   const scale = size.w / design.w;
   return (
     <div className="canvas-frame phone" ref={frame}>
-      <Canvas dpr={1} flat camera={{ fov: 66, near: 0.3, far: 6500 }}>
-        <PhoneRenderResolution />
-        <Background />
-        <PhoneScreen link={link} view={view} camera={camera} dim={dimmed} onDim={setDim} onCameraList={openList} />
-      </Canvas>
+      <canvas ref={setCanvas} />
+      <PhoneScreen
+        canvas={canvas}
+        bufferWidth={buf.w}
+        bufferHeight={buf.h}
+        link={link}
+        view={view}
+        dim={dimmed}
+        onDim={setDim}
+        onCameraList={openList}
+      />
       {linked && !dim && (
         <select
           ref={list}

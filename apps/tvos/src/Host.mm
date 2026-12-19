@@ -20,11 +20,23 @@ Payloads gPayloads;
 FrameStats gFrameStats;
 
 double NowMs() {
-  static mach_timebase_info_data_t tb;
+  static double scale;
   static uint64_t start;
   static dispatch_once_t once;
-  dispatch_once(&once, ^{ mach_timebase_info(&tb); start = mach_absolute_time(); });
-  return (double)(mach_absolute_time() - start) * tb.numer / tb.denom / 1e6;
+  dispatch_once(&once, ^{
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+    scale = (double)tb.numer / ((double)tb.denom * 1e6);
+    start = mach_absolute_time();
+  });
+  return (double)(mach_absolute_time() - start) * scale;
+}
+
+CGColorSpaceRef DeviceRGB() {
+  static CGColorSpaceRef cs;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ cs = CGColorSpaceCreateDeviceRGB(); });
+  return cs;
 }
 
 static NSString *gLogUrl;
@@ -239,6 +251,9 @@ NATIVE(N_query) {
     double now = NowMs();
     return MakeString(ctx, gFrameStats.summary(now - args[0], now));
   }
+  if (kind == 18) {  // non-blocking KHR_parallel_shader_compile completion check
+    return JSValueMakeBoolean(ctx, gHost.renderer->isReady((int)args[0], (int)args[1]));
+  }
   size_t outLength = 0;
   uint8_t *out = argc > 7 ? BytesOf(ctx, argv[7], &outLength) : nullptr;
   id result = nil;
@@ -256,19 +271,23 @@ NATIVE(N_measureText) {
 }
 
 static std::shared_ptr<DecodedImage> Decode(NSData *data, NSString **error) {
+  static CFDictionaryRef opts;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    NSDictionary *d = @{ (id)kCGImageSourceShouldCache: @NO, (id)kCGImageSourceShouldCacheImmediately: @NO };
+    opts = (CFDictionaryRef)CFBridgingRetain(d);
+  });
   CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, nullptr);
-  CGImageRef img = src ? CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef) @{ (id)kCGImageSourceShouldCacheImmediately: @YES }) : nullptr;
+  CGImageRef img = src ? CGImageSourceCreateImageAtIndex(src, 0, opts) : nullptr;
   if (src) CFRelease(src);
   if (!img) { *error = @"not a decodable image"; return nullptr; }
   auto d = std::make_shared<DecodedImage>();
   d->width = (int)CGImageGetWidth(img); d->height = (int)CGImageGetHeight(img);
   d->pixels.resize((size_t)d->width * d->height * 4);
-  CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-  CGContextRef c = CGBitmapContextCreate(d->pixels.data(), d->width, d->height, 8, (size_t)d->width * 4, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+  CGContextRef c = CGBitmapContextCreate(d->pixels.data(), d->width, d->height, 8, (size_t)d->width * 4, DeviceRGB(), (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
   CGContextSetBlendMode(c, kCGBlendModeCopy);
   CGContextDrawImage(c, CGRectMake(0, 0, d->width, d->height), img);
   CGContextRelease(c);
-  CGColorSpaceRelease(cs);
   CGImageRelease(img);
   return d;
 }
@@ -493,6 +512,12 @@ NATIVE(N_noop4) {
   std::unique_ptr<Renderer> _renderer;
   BOOL _ready;
   NSMutableArray *_pending;
+  JSObjectRef _fnFrame;
+  JSObjectRef _fnEndFrame;
+  JSObjectRef _fnHasFrameCallbacks;
+  JSObjectRef _fnTimers;
+  JSObjectRef _fnKey;
+  JSObjectRef _fnAudioEnded;
 }
 
 - (Renderer *)renderer { return _renderer.get(); }
@@ -555,7 +580,15 @@ NATIVE(N_noop4) {
 }
 
 - (void)callHost:(const char *)name args:(const JSValueRef *)args count:(size_t)count {
-  [self call:[self hostFunction:name] args:args count:count];
+  JSObjectRef fn = nullptr;
+  if (strcmp(name, "audioEnded") == 0) fn = _fnAudioEnded;
+  else if (strcmp(name, "frame") == 0) fn = _fnFrame;
+  else if (strcmp(name, "endFrame") == 0) fn = _fnEndFrame;
+  else if (strcmp(name, "hasFrameCallbacks") == 0) fn = _fnHasFrameCallbacks;
+  else if (strcmp(name, "timers") == 0) fn = _fnTimers;
+  else if (strcmp(name, "key") == 0) fn = _fnKey;
+  else fn = [self hostFunction:name];
+  [self call:fn args:args count:count];
 }
 
 - (void)reportException:(JSValueRef)exc {
@@ -668,6 +701,17 @@ static void Define(JSContextRef ctx, JSObjectRef obj, const char *name, JSValueR
     self.hostObject = (JSObjectRef)JSObjectGetProperty(self.context, JSContextGetGlobalObject(self.context), s, nullptr);
     JSStringRelease(s);
     JSValueProtect(self.context, self.hostObject);
+    auto cacheHostFn = [&](const char *name) -> JSObjectRef {
+      JSObjectRef fn = [self hostFunction:name];
+      if (fn) JSValueProtect(self.context, fn);
+      return fn;
+    };
+    _fnFrame = cacheHostFn("frame");
+    _fnEndFrame = cacheHostFn("endFrame");
+    _fnHasFrameCallbacks = cacheHostFn("hasFrameCallbacks");
+    _fnTimers = cacheHostFn("timers");
+    _fnKey = cacheHostFn("key");
+    _fnAudioEnded = cacheHostFn("audioEnded");
     [self evaluateFile:c[@"script"] ?: @"index.js"];
   }
 
@@ -687,28 +731,33 @@ static void Define(JSContextRef ctx, JSObjectRef obj, const char *name, JSValueR
   // Like a browser that's GPU-bound: no new frame while two are still on their way to the screen.
   if (_renderer->framesInFlight() >= 2) return;
   JSGlobalContextRef ctx = self.context;
-  JSValueRef has = [self call:[self hostFunction:"hasFrameCallbacks"] args:nullptr count:0];
+  JSValueRef has = [self call:_fnHasFrameCallbacks args:nullptr count:0];
   bool frame = has && JSValueToBoolean(ctx, has);
   double t0 = NowMs();
   if (frame) {
     gFrameStats.beginFrame(t0);
     JSValueRef ts = JSValueMakeNumber(ctx, t0);
-    [self callHost:"frame" args:&ts count:1];
+    [self call:_fnFrame args:&ts count:1];
   }
   double t1 = NowMs();
-  [self callHost:"endFrame" args:nullptr count:0];
+  [self call:_fnEndFrame args:nullptr count:0];
   if (frame) { gFrameStats.js(t1 - t0); gFrameStats.submitted(NowMs() - t1); }
 }
 
 - (void)wakeAfter:(double)ms {
-  if (self.timer) { CFRunLoopTimerInvalidate(self.timer); CFRelease(self.timer); }
+  CFAbsoluteTime fireAt = CFAbsoluteTimeGetCurrent() + std::max(0.0, ms) / 1000.0;
+  if (self.timer) {
+    CFRunLoopTimerSetNextFireDate(self.timer, fireAt);
+    return;
+  }
+  // A large repeating interval keeps the timer valid after firing so it can be reused via
+  // CFRunLoopTimerSetNextFireDate without re-allocating or re-adding to the run loop.
+  static constexpr CFTimeInterval kDistantInterval = 1e9;
   __weak JSHost *weakSelf = self;
-  self.timer = CFRunLoopTimerCreateWithHandler(kCFAllocatorDefault, CFAbsoluteTimeGetCurrent() + ms / 1000.0, 0, 0, 0, ^(CFRunLoopTimerRef) {
+  self.timer = CFRunLoopTimerCreateWithHandler(kCFAllocatorDefault, fireAt, kDistantInterval, 0, 0, ^(CFRunLoopTimerRef) {
     JSHost *host = weakSelf;
     if (!host) return;
-    CFRelease(host.timer);
-    host.timer = nullptr;
-    @autoreleasepool { [host callHost:"timers" args:nullptr count:0]; }
+    @autoreleasepool { [host call:host->_fnTimers args:nullptr count:0]; }
   });
   CFRunLoopAddTimer(self.runLoop, self.timer, kCFRunLoopCommonModes);
 }
@@ -716,7 +765,7 @@ static void Define(JSContextRef ctx, JSObjectRef obj, const char *name, JSValueR
 - (void)sendKey:(NSString *)key code:(NSString *)code type:(NSString *)type repeat:(BOOL)repeat {
   [self perform:^(JSGlobalContextRef ctx) {
     JSValueRef args[] = { MakeString(ctx, type), MakeString(ctx, key), MakeString(ctx, code), JSValueMakeBoolean(ctx, repeat) };
-    [self callHost:"key" args:args count:4];
+    [self call:self->_fnKey args:args count:4];
   }];
 }
 

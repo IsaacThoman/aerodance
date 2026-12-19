@@ -51,6 +51,7 @@ export default defineConfig({
   }],
   // The menu dancers import code from packages/character; keep one copy of each runtime.
   resolve: { dedupe: ['react', 'react-dom', 'three', '@react-three/fiber'] },
+  define: { __TVOS__: false },
   // Only the pose worker imports MediaPipe, and Vite's dependency scan doesn't follow workers:
   // without this the dev server reloads the page the first time a camera starts.
   optimizeDeps: { include: ['@mediapipe/tasks-vision'] },
@@ -64,6 +65,17 @@ export default defineConfig({
         main: fileURLToPath(new URL('./apps/web/index.html', import.meta.url)),
         pair: fileURLToPath(new URL('./apps/web/pair/index.html', import.meta.url)),
         remote: fileURLToPath(new URL('./apps/web/remote/index.html', import.meta.url)),
+      },
+      output: {
+        // Isolate stable vendor libraries so app deploys keep vendor chunks cached, while
+        // keeping /pair/ and /remote/ completely free of Three.js and @react-three/fiber.
+        codeSplitting: {
+          groups: [
+            { name: 'react', test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/, priority: 30 },
+            { name: 'three', test: /node_modules[\\/]three[\\/]/, priority: 20 },
+            { name: 'r3f', test: /node_modules[\\/]@react-three[\\/]/, priority: 15 },
+          ],
+        },
       },
     },
   },

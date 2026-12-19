@@ -84,12 +84,14 @@ function SceneHost() {
 const nextFrame = () => new Promise<void>(r => requestAnimationFrame(() => r()));
 /** The scene mounted last, kept for the next render that asks for the same one (clip frames). */
 let mounted: { key: string; canvas: HTMLCanvasElement } | null = null;
+let lastAdvance: { key: string; dancers: string; t: number } | null = null;
 const sceneKey = (r: SceneRequest, revision: string) => JSON.stringify({ ...r, bundle: undefined, calibrations: undefined, revision });
 /** Mounts a scene and waits until it and every dancer's rig have loaded; returns its canvas. */
 async function showScene(request: SceneRequest, dancers: number, revision: string): Promise<HTMLCanvasElement> {
   const key = sceneKey(request, revision);
   if (mounted && mounted.key === key && mounted.canvas.isConnected) return mounted.canvas;
   mounted = null;
+  lastAdvance = null;
   sceneRoot = null;
   const deadline = performance.now() + 60000;
   await Promise.race([new Promise<void>(resolve => mountScene(request, resolve)),
@@ -249,8 +251,16 @@ async function renderNow(spec: RenderSpec): Promise<string> {
     return { time: `${(t / 1000).toFixed(3)}s`, beat: beat === null ? null : `beat ${beat.toFixed(2)}` };
   };
   const before = spec.before !== undefined && spec.before !== null ? await loadBefore(spec.before) : null;
-  // 2D views.
+  // 2D views: prefetch unique video frames with bounded concurrency before drawing cells.
   const frameWidth = Math.min(dance.frame.width, Math.round(cellW / crop.w));
+  if (dance.sources.video && spec.views.some(v => v === 'source' || v === 'overlay')) {
+    const unique = [...new Set(spec.times)];
+    const concurrency = Math.min(6, unique.length);
+    let next = 0;
+    await Promise.all(Array.from({ length: concurrency }, async () => {
+      while (next < unique.length) await frameImage(unique[next++], frameWidth, dance.sources.video);
+    }));
+  }
   for (const [row, t] of spec.times.entries()) {
     if (spec.labels && !wrap) {
       const label = timeLabel(t);
@@ -279,6 +289,8 @@ async function renderNow(spec: RenderSpec): Promise<string> {
     }
   }
   // 3D views, one scene per view, stepped to each time.
+  const dancersKey = spec.dancers ? spec.dancers.join(',') : '*';
+  const singleFrame = spec.times.length === 1;
   for (const [col, view] of spec.views.entries()) {
     if (view !== 'character' && view !== 'stage') continue;
     let canvas: HTMLCanvasElement;
@@ -296,8 +308,12 @@ async function renderNow(spec: RenderSpec): Promise<string> {
         ? null : sample(t - dance.dancers[i].timeOffsetMs));
       poses.current = data.evaluators.map((e, i) => ({ playerId: i, landmarks: e.landmarks(t) }) as Pose)
         .map((p, i) => spec.dancers && !spec.dancers.includes(dance.dancers[i].id) ? null : p);
-      // A couple of steps, so smoothing that depends on the last frame settles.
-      advance(t / 1000 - 1 / 30); advance(t / 1000);
+      // Settle smoothing on discontinuous jumps or contact sheets; sequential single-frame clip renders step directly.
+      const sequential = singleFrame && lastAdvance !== null && mounted !== null && lastAdvance.key === mounted.key
+        && lastAdvance.dancers === dancersKey && t > lastAdvance.t && t - lastAdvance.t <= 100 + 1e-6;
+      if (!sequential) advance(t / 1000 - 1 / 30);
+      advance(t / 1000);
+      lastAdvance = singleFrame && mounted ? { key: mounted.key, dancers: dancersKey, t } : null;
       const v = cell(row, col);
       g.drawImage(canvas, v.x, v.y, v.w, v.h);
       if (spec.labels && (row === 0 || wrap)) dance.dancers.forEach((d, i) => drawTag(g, d.id, v.x + 6 + i * 38, v.y + 6, { size: 11, color: DANCER_COLORS[i] }));
