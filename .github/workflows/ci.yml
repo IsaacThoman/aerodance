@@ -80,7 +80,8 @@ jobs:
   dance-browser:
     # The dance tool in Chromium: the animation Studio, its renderer and MediaPipe tracking of a
     # fixture video. It needs FFmpeg, which the Playwright images lack, so it runs on the runner.
-    runs-on: ubuntu-latest
+    # Pin to ubuntu-24.04 (noble) to match Playwright 1.58.2's supported OS list.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
