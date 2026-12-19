@@ -1,10 +1,10 @@
-import { useLayoutEffect } from 'react';
+import { useLayoutEffect, useMemo } from 'react';
 import { useThree } from '@react-three/fiber';
 import * as THREE from 'three';
 import { useDisposable } from '../../stages/shared/hooks.ts';
 import { shaderMaterial } from '../../stages/shared/glsl.ts';
 import { useBackdropFrame } from '../shared/frame.ts';
-import { SURFACE_BAKE, bakeCube, makeCubeTarget } from './bake.ts';
+import { SURFACE_BAKE, bakeCube, getCachedCube } from './bake.ts';
 import { CLOUD_SPEED, PLANET_AXIS, PLANET_CENTER, PLANET_RADIUS, SPIN_SPEED, world } from './layout.ts';
 
 /** Texels along each face of the planet's baked maps. */
@@ -34,8 +34,13 @@ function planetToLocal(target: THREE.Matrix3, angle: number): void {
  */
 export function Planet() {
   const gl = useThree((s) => s.gl);
-  const surface = useDisposable(() => makeCubeTarget(SURFACE_SIZE));
-  useLayoutEffect(() => bakeCube(gl, surface, SURFACE_BAKE), [gl, surface]);
+  const surfaceEntry = useMemo(() => getCachedCube(gl, `surface:${SURFACE_SIZE}`, SURFACE_SIZE), [gl]);
+  const surface = surfaceEntry.target;
+  useLayoutEffect(() => {
+    if (surfaceEntry.baked) return;
+    bakeCube(gl, surface, SURFACE_BAKE);
+    surfaceEntry.baked = true;
+  }, [gl, surfaceEntry, surface]);
 
   const material = useDisposable(
     () =>

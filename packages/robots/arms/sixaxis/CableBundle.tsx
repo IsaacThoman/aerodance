@@ -71,14 +71,25 @@ export function CableBundle({ runs, material }: { runs: readonly CableRun[]; mat
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(count * 3), 3).setUsage(THREE.DynamicDrawUsage));
     g.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(count * 3), 3).setUsage(THREE.DynamicDrawUsage));
-    g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(uv), 2).setUsage(THREE.DynamicDrawUsage));
+    g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(uv), 2));
     g.setAttribute('uv1', new THREE.Float32BufferAttribute(uv1, 2));
     g.setIndex(index);
     g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e6);
     const dirs = runs.map((r) => [new THREE.Vector3(...r.fromDir).normalize(), new THREE.Vector3(...r.toDir).normalize()]);
+    const radialTables = runs.map((r) => {
+      const rad = r.radial ?? 10;
+      const cos = new Float32Array(rad + 1);
+      const sin = new Float32Array(rad + 1);
+      for (let i = 0; i <= rad; i++) {
+        const angle = (i / rad) * Math.PI * 2;
+        cos[i] = Math.cos(angle);
+        sin[i] = Math.sin(angle);
+      }
+      return { cos, sin };
+    });
     // Each run's ribs are laid out along its length the first time it's drawn, then kept.
     const lengths = runs.map(() => 0);
-    return { g, offsets, dirs, lengths, centres: new Float32Array(65 * 3) };
+    return { g, offsets, dirs, radialTables, lengths, centres: new Float32Array(65 * 3) };
   }, [runs]);
   useEffect(() => () => built.g.dispose(), [built]);
 
@@ -91,6 +102,7 @@ export function CableBundle({ runs, material }: { runs: readonly CableRun[]; mat
     const normal = built.g.getAttribute('normal') as THREE.BufferAttribute;
     const uv = built.g.getAttribute('uv') as THREE.BufferAttribute;
     const c = built.centres;
+    let uvDirty = false;
     runs.forEach((run, r) => {
       const from = run.from.current;
       const to = run.to.current;
@@ -114,6 +126,7 @@ export function CableBundle({ runs, material }: { runs: readonly CableRun[]; mat
       const c2y = _b.y - _db.y * bow;
       const c2z = _b.z - _db.z * bow;
       let length = 0;
+      const needUv = built.lengths[r] === 0;
       for (let j = 0; j <= seg; j++) {
         const s = j / seg;
         const u = 1 - s;
@@ -124,11 +137,15 @@ export function CableBundle({ runs, material }: { runs: readonly CableRun[]; mat
         c[j * 3] = w0 * _a.x + w1 * c1x + w2 * c2x + w3 * _b.x;
         c[j * 3 + 1] = w0 * _a.y + w1 * c1y + w2 * c2y + w3 * _b.y - sag * 4 * s * u;
         c[j * 3 + 2] = w0 * _a.z + w1 * c1z + w2 * c2z + w3 * _b.z;
-        if (j > 0) length += Math.hypot(c[j * 3] - c[j * 3 - 3], c[j * 3 + 1] - c[j * 3 - 2], c[j * 3 + 2] - c[j * 3 - 1]);
+        if (needUv && j > 0) length += Math.hypot(c[j * 3] - c[j * 3 - 3], c[j * 3 + 1] - c[j * 3 - 2], c[j * 3 + 2] - c[j * 3 - 1]);
       }
-      if (!built.lengths[r]) built.lengths[r] = length;
+      if (needUv) {
+        built.lengths[r] = length || 1e-6;
+        uvDirty = true;
+      }
       const ribs = ((run.ribs ?? 0) * built.lengths[r]) / RIBS_PER_TILE;
       const base = built.offsets[r];
+      const { cos: cosTable, sin: sinTable } = built.radialTables[r];
       for (let j = 0; j <= seg; j++) {
         const k = Math.min(j + 1, seg);
         const h = Math.max(j - 1, 0);
@@ -149,23 +166,23 @@ export function CableBundle({ runs, material }: { runs: readonly CableRun[]; mat
         }
         _prev.copy(_t);
         _bn.crossVectors(_t, _n);
+        const vCoord = needUv ? (j / seg) * ribs : 0;
         for (let i = 0; i <= rad; i++) {
-          const angle = (i / rad) * Math.PI * 2;
-          const cos = Math.cos(angle);
-          const sin = Math.sin(angle);
+          const cos = cosTable[i];
+          const sin = sinTable[i];
           const nx = _n.x * cos + _bn.x * sin;
           const ny = _n.y * cos + _bn.y * sin;
           const nz = _n.z * cos + _bn.z * sin;
           const v = base + j * (rad + 1) + i;
           normal.setXYZ(v, nx, ny, nz);
           position.setXYZ(v, c[j * 3] + nx * run.radius, c[j * 3 + 1] + ny * run.radius, c[j * 3 + 2] + nz * run.radius);
-          uv.setY(v, (j / seg) * ribs);
+          if (needUv) uv.setY(v, vCoord);
         }
       }
     });
     position.needsUpdate = true;
     normal.needsUpdate = true;
-    uv.needsUpdate = true;
+    if (uvDirty) uv.needsUpdate = true;
   }, 0.2);
 
   return <mesh ref={mesh} geometry={built.g} material={material} castShadow receiveShadow frustumCulled={false} userData={{ walkThrough: true }} />;

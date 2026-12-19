@@ -3,7 +3,7 @@ import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
 import { useDisposable } from './hooks.ts';
 import { makeRandom } from './random.ts';
-import { noise, shaderMaterial, uniform } from './glsl.ts';
+import { hash, shaderMaterial, uniform } from './glsl.ts';
 import type { Vec2, Vec3 } from '../catalog.ts';
 
 export interface SkyDomeProps {
@@ -71,7 +71,7 @@ export function SkyDome({
           uniform vec3 uTop, uHorizon, uBottom, uSunColor, uSunDir;
           uniform float uExponent, uSunDisc, uSunGlow, uSunSize, uStars, uTime;
           varying vec3 vDir;
-          ${noise}
+          ${hash}
           void main() {
             vec3 d = normalize(vDir);
             float h = d.y;
@@ -120,11 +120,17 @@ export function SkyDome({
   );
 }
 
+const cloudAtlasCache = new Map<string, THREE.CanvasTexture>();
+
 /**
  * 2x2 atlas of fluffy cumulus clouds. RGB (premultiplied) encodes lighting
  * (1 = sunlit top, 0 = shaded underside); alpha encodes density.
+ * Cached by (seed, cell); callers must not dispose the returned shared texture.
  */
 export function makeCloudAtlas(seed = 7, cell = 512): THREE.CanvasTexture {
+  const cacheKey = `${seed}:${cell}`;
+  const cached = cloudAtlasCache.get(cacheKey);
+  if (cached) return cached;
   const canvas = document.createElement('canvas');
   canvas.width = cell * 2;
   canvas.height = cell * 2;
@@ -179,6 +185,7 @@ export function makeCloudAtlas(seed = 7, cell = 512): THREE.CanvasTexture {
   const texture = new THREE.CanvasTexture(canvas);
   texture.premultiplyAlpha = true;
   texture.colorSpace = THREE.NoColorSpace;
+  cloudAtlasCache.set(cacheKey, texture);
   return texture;
 }
 
@@ -229,7 +236,7 @@ export function CloudField({
   opacity = 1,
   renderOrder = -500,
 }: CloudFieldProps) {
-  const texture = useDisposable(() => makeCloudAtlas(seed), [seed]);
+  const texture = useMemo(() => makeCloudAtlas(seed), [seed]);
   const geometry = useDisposable(() => {
     const rand = makeRandom(seed * 13 + 1);
     const plane = new THREE.PlaneGeometry(1, 1, 1, 1);

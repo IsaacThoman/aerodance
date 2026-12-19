@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef } from 'react';
+import { useLayoutEffect, useMemo, useRef } from 'react';
 import { useThree } from '@react-three/fiber';
 import * as THREE from 'three';
 import { useDisposable } from '../../stages/shared/hooks.ts';
@@ -6,7 +6,7 @@ import { makeRandom } from '../../stages/shared/random.ts';
 import { noise, shaderMaterial } from '../../stages/shared/glsl.ts';
 import { RENDER_HEIGHT, RENDER_WIDTH } from '../../stages/shared/post.tsx';
 import { useBackdropFrame } from '../shared/frame.ts';
-import { NEBULA_BAKE, bakeCube, makeCubeTarget } from './bake.ts';
+import { NEBULA_BAKE, bakeCube, getCachedCube } from './bake.ts';
 import { SUN_SIZE, frameDirection, world } from './layout.ts';
 
 /** How far out the sky and stars are drawn, following the camera. */
@@ -26,11 +26,14 @@ export function useStretch(): number {
 export function SpaceSky() {
   const gl = useThree((s) => s.gl);
   const mesh = useRef<THREE.Mesh>(null);
-  const nebula = useDisposable(() => makeCubeTarget(256));
+  const nebulaEntry = useMemo(() => getCachedCube(gl, 'nebula:256', 256), [gl]);
+  const nebula = nebulaEntry.target;
   useLayoutEffect(() => {
+    if (nebulaEntry.baked) return;
     const band = new THREE.Vector3().crossVectors(frameDirection(0.02, 0.05), frameDirection(0.75, 0.22)).normalize();
     bakeCube(gl, nebula, NEBULA_BAKE, { uBand: { value: band } });
-  }, [gl, nebula]);
+    nebulaEntry.baked = true;
+  }, [gl, nebulaEntry, nebula]);
 
   const material = useDisposable(
     () =>
@@ -202,18 +205,21 @@ export function Moon() {
           float b = length(vCenter - rd * tca);
           float px = max(fwidth(b), 1e-4);
           float cover = 1.0 - smoothstep(uRadius - px, uRadius + px, b);
-          float th = sqrt(max(uRadius * uRadius - b * b, 0.0));
-          vec3 n = normalize(rd * (tca - th) - vCenter);
-          vec3 wn = transpose(mat3(viewMatrix)) * n;
-          vec3 l = normalize(mat3(viewMatrix) * uSunDir);
-          float maria = smoothstep(-0.05, 0.3, fbm(wn * 1.7 + 3.0));
-          float mottle = fbm(wn * 6.0 + 9.0);
-          vec3 albedo = mix(vec3(0.8, 0.84, 0.9), vec3(0.4, 0.45, 0.55), maria * 0.7) * (0.92 + 0.16 * mottle);
-          float ndl = dot(n, l);
-          float lit = smoothstep(-0.04, 0.22, ndl);
-          float mu = max(dot(n, -rd), 0.0);
-          // The dark side is faintly lit by the planet below it.
-          vec3 col = albedo * (lit * 2.2 + vec3(0.025, 0.04, 0.08)) + vec3(0.25, 0.55, 1.0) * pow(1.0 - mu, 3.0) * (0.1 + lit * 0.4);
+          vec3 col = vec3(0.0);
+          if (cover > 0.0) {
+            float th = sqrt(max(uRadius * uRadius - b * b, 0.0));
+            vec3 n = normalize(rd * (tca - th) - vCenter);
+            vec3 wn = transpose(mat3(viewMatrix)) * n;
+            vec3 l = normalize(mat3(viewMatrix) * uSunDir);
+            float maria = smoothstep(-0.05, 0.3, fbm(wn * 1.7 + 3.0));
+            float mottle = fbm(wn * 6.0 + 9.0);
+            vec3 albedo = mix(vec3(0.8, 0.84, 0.9), vec3(0.4, 0.45, 0.55), maria * 0.7) * (0.92 + 0.16 * mottle);
+            float ndl = dot(n, l);
+            float lit = smoothstep(-0.04, 0.22, ndl);
+            float mu = max(dot(n, -rd), 0.0);
+            // The dark side is faintly lit by the planet below it.
+            col = albedo * (lit * 2.2 + vec3(0.025, 0.04, 0.08)) + vec3(0.25, 0.55, 1.0) * pow(1.0 - mu, 3.0) * (0.1 + lit * 0.4);
+          }
           float halo = exp(-max(b - uRadius, 0.0) / (uRadius * 0.18)) * (1.0 - smoothstep(1.25, 1.48, b / uRadius)) * (1.0 - cover);
           gl_FragColor = vec4(col * cover + vec3(0.1, 0.18, 0.32) * halo * 0.2, cover);
         }

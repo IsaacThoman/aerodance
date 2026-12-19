@@ -24,6 +24,32 @@ const BAKE_VERTEX = /* glsl */ `
   }
 `;
 
+export interface CachedCube {
+  target: THREE.WebGLCubeRenderTarget;
+  baked: boolean;
+}
+
+const cubeCache = new WeakMap<THREE.WebGLRenderer, Map<string, CachedCube>>();
+
+/**
+ * Returns a cached cube render target for `(gl, key)`, creating it on first use so remounting
+ * Orbit reuses the already-baked planet and nebula cubemaps instead of re-baking them.
+ * Callers must not dispose the returned target.
+ */
+export function getCachedCube(gl: THREE.WebGLRenderer, key: string, size: number): CachedCube {
+  let cache = cubeCache.get(gl);
+  if (!cache) {
+    cache = new Map();
+    cubeCache.set(gl, cache);
+  }
+  let entry = cache.get(key);
+  if (!entry) {
+    entry = { target: makeCubeTarget(size), baked: false };
+    cache.set(key, entry);
+  }
+  return entry;
+}
+
 /**
  * Draws `fragmentShader` into all six faces of `target`. The shader gets `varying vec3 vDir`, the
  * direction of the texel from the cube's centre (unnormalised), and writes gl_FragColor.

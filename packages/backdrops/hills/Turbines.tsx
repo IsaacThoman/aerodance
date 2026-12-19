@@ -44,7 +44,10 @@ function buildTurbine() {
     b.rotateZ((i / 3) * Math.PI * 2);
     blades.push(part(b, 1));
   }
-  return mergeGeometries([part(tower, 0), part(collar, 0), part(nacelle, 0), ...blades]);
+  const parts = [part(tower, 0), part(collar, 0), part(nacelle, 0), ...blades];
+  const merged = mergeGeometries(parts);
+  parts.forEach((p) => p.dispose());
+  return merged;
 }
 
 /** A turbine on the ridge: [x, z, scale]. */

@@ -147,6 +147,8 @@ export class Round {
   passes: (PassResult | null)[];
   /** What the ball hit this frame, the robot's paddle and the serves too (a paddle's `by` is its player; the robot's has none): for sounds and the like. */
   events: FlightEvent[] = [];
+  /** Cached `planReturn` result until the ball bounces, is hit, or nears contact. */
+  private botPlan: { ball: Ball; farBounce: boolean; botAlways: boolean; hitTime: number; at: V3 | null } | null = null;
 
   constructor(rigs: Rig[], play: Play, rand: () => number = Math.random) {
     this.rigs = rigs;
@@ -241,6 +243,7 @@ export class Round {
   private over() {
     this.flying = false;
     this.bot.aim = null;
+    this.botPlan = null;
     this.heldSince = this.time;
     this.serveSeen = null;
     if (this.two) {
@@ -256,6 +259,7 @@ export class Round {
     this.ball = { pos: { ...this.ball.pos }, vel, cooldown };
     this.lagged = new LaggedBall(this.ball, this.time);
     this.drawnOff = v3();
+    this.botPlan = null;
     for (const p of this.players) p.pass = null;
     Object.assign(this, { flying: true, deadAt: Infinity, slowSince: null, servedAt: this.time, bouncedOn: null });
   }
@@ -399,6 +403,7 @@ export class Round {
       }));
       const flight = flightStep(lagged, worldDt, swingers, help, play.timeScale, two ? PACE.rally : undefined);
       this.events.push(...flight.events);
+      if (flight.events.length || flight.swung || flight.hit) this.botPlan = null;
       // Drawn from where it was, easing onto where a hit (judged a lag ago) put it.
       const by = flight.events.find((e): e is FlightEvent & { type: 'paddle' } => e.type === 'paddle')?.by;
       if ((flight.swung || flight.hit) && by !== undefined && you[by].lag > 0) this.drawnOff = v3(before.x + this.drawnOff.x - ball.pos.x, before.y + this.drawnOff.y - ball.pos.y, before.z + this.drawnOff.z - ball.pos.z);
@@ -438,7 +443,30 @@ export class Round {
       if (!two) {
         // The bot goes to where it will meet the player's return (a fair one, or any it can get to if
         // it returns everything), and hits it as it gets there. Returning a miss ends the rally's count.
-        plan = this.yours && this.deadAt === Infinity && !this.serve ? planReturn(ball, this.farBounce, play.botAlways) : null;
+        if (this.yours && this.deadAt === Infinity && !this.serve) {
+          const cached = this.botPlan;
+          if (
+            cached &&
+            cached.ball === ball &&
+            cached.farBounce === this.farBounce &&
+            cached.botAlways === play.botAlways &&
+            (cached.at === null || cached.hitTime - this.time > worldDt * 2)
+          ) {
+            plan = cached.at ? { t: Math.max(0, cached.hitTime - this.time), at: cached.at } : null;
+          } else {
+            plan = planReturn(ball, this.farBounce, play.botAlways);
+            this.botPlan = {
+              ball,
+              farBounce: this.farBounce,
+              botAlways: play.botAlways,
+              hitTime: plan ? this.time + plan.t : Infinity,
+              at: plan ? plan.at : null,
+            };
+          }
+        } else {
+          this.botPlan = null;
+          plan = null;
+        }
         // The spot its shot will go to, chosen as it sets off for the ball (its paddle turns to face it).
         if (plan) this.bot.aim ??= botTarget(play.botLevel, this.rand, rigs[0].paddle);
         if (plan && plan.t <= worldDt * 1.01 && dist(this.bot.pos, plan.at) < 0.3) {
@@ -447,6 +475,7 @@ export class Round {
           // (Its paddle's sound is the only thing of the hit left to say: the round has taken it in.)
           this.events.push(lagged.hitThen(0, (struck) => botShot(struck.pos, play.botLevel, this.rand, aim))[0]);
           Object.assign(this, { touchedAt: this.time, hitThisServe: false, yours: false, farBounce: false, slowSince: null, bouncedOn: null });
+          this.botPlan = null;
           this.bot.hitAt = this.time;
           this.bot.aim = null;
         }

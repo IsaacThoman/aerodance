@@ -98,9 +98,11 @@ void main() {
   // Distant rock ridge and coral, hazy blue.
   float ridge = ${SAND.toFixed(2)} + 0.9 + 0.5 * sin(s * 0.45 + uSeed) + 0.3 * sin(s * 1.3 + uSeed * 2.0);
   col = mix(col, vec3(0.02, 0.16, 0.36), smoothstep(ridge + 0.05, ridge - 0.05, y));
-  float cid, ty;
-  float far = coral(vec2(s / 1.3, (y - ridge + 0.2) / 1.3), uSeed + 11.0, cid, ty);
-  col = mix(col, mix(vec3(0.05, 0.25, 0.5), coralColor(cid) * 0.45, 0.35) * (0.7 + 0.5 * ty), far);
+  if (y < ridge + 1.8) {
+    float cid, ty;
+    float far = coral(vec2(s / 1.3, (y - ridge + 0.2) / 1.3), uSeed + 11.0, cid, ty);
+    col = mix(col, mix(vec3(0.05, 0.25, 0.5), coralColor(cid) * 0.45, 0.35) * (0.7 + 0.5 * ty), far);
+  }
   // Kelp swaying in the current.
   for (int i = 0; i < 2; i++) {
     float fi = float(i);
@@ -130,6 +132,7 @@ void main() {
   float s = atan(vW.x, vW.z) * ${CURTAIN_R.toFixed(2)};
   float y = vW.y;
   float base = ${SAND.toFixed(2)} + 0.15 + 0.25 * sin(s * 0.7 + uSeed);
+  if (y >= base + 1.3) discard;
   float cid, ty;
   float m = coral(vec2(s / 0.95, (y - base) / 0.95), uSeed, cid, ty);
   float rock = smoothstep(base + 0.05, base - 0.05, y);

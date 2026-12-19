@@ -17,6 +17,8 @@ export class LaggedBall {
   ball: Ball;
   time = 0;
   private past: { t: number; ball: Ball }[] = [];
+  // Per-step cache for `then(ago)`: cleared whenever time advances or a hit rewrites `past`.
+  private thenCache: { ago: number; ball: Ball }[] = [];
 
   constructor(ball: Ball, time = 0) {
     this.ball = ball;
@@ -28,16 +30,21 @@ export class LaggedBall {
     this.ball = ball;
     this.time = time;
     this.past = [{ t: time, ball: copy(ball) }];
+    this.thenCache.length = 0;
   }
 
   /** The ball as it was `ago` seconds back (or as far back as is known). */
   then(ago: number): Ball {
+    for (let i = 0; i < this.thenCache.length; i++) {
+      if (this.thenCache[i].ago === ago) return copy(this.thenCache[i].ball);
+    }
     const t = this.time - ago;
     let i = this.past.length - 1;
     while (i > 0 && this.past[i].t > t) i--;
     const kept = this.past[i];
     const b = copy(kept.ball);
     if (t > kept.t) stepBall(b, t - kept.t, null, null);
+    this.thenCache.push({ ago, ball: copy(b) });
     return b;
   }
 
@@ -50,6 +57,7 @@ export class LaggedBall {
     if (ago > 0) stepBall(ghost, ago, null, null, events);
     this.ball.pos = ghost.pos; this.ball.vel = ghost.vel; this.ball.cooldown = ghost.cooldown;
     this.past = [{ t: this.time, ball: copy(this.ball) }];
+    this.thenCache.length = 0;
     return events;
   }
 
@@ -83,6 +91,7 @@ export class LaggedBall {
     if (hit) this.past = [];
     this.past.push({ t: this.time, ball: copy(this.ball) });
     while (this.past.length > 1 && this.past[1].t < this.time - KEPT) this.past.shift();
+    this.thenCache.length = 0;
     return { events, hit };
   }
 }

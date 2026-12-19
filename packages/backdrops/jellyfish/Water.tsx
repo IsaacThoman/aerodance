@@ -69,13 +69,15 @@ export function Water({ shared }: { shared: SharedUniforms }) {
           c += uSurface * (pow(sd, 8.0) * 0.22 + pow(sd, 40.0) * 0.5);
 
           // Rays fanning down from it: noise round the angle about the sun, shifting slowly.
-          vec2 q = vec2(dot(d, uSunX), dot(d, uSunY));
-          vec2 ring = q / max(length(q), 1e-4);
-          float r1 = snoise(vec3(ring * 9.0, uTime * 0.045));
-          float r2 = snoise(vec3(ring * 23.0 + 7.0, uTime * 0.07 + 3.0));
-          float rays = smoothstep(-0.1, 0.85, r1 * 0.65 + r2 * 0.35);
-          rays *= 0.75 + 0.25 * sin(uTime * 0.3 + r1 * 4.0);
-          c += uRay * rays * smoothstep(0.38, 0.95, sd);
+          if (sd >= 0.38) {
+            vec2 q = vec2(dot(d, uSunX), dot(d, uSunY));
+            vec2 ring = q / max(length(q), 1e-4);
+            float r1 = snoise(vec3(ring * 9.0, uTime * 0.045));
+            float r2 = snoise(vec3(ring * 23.0 + 7.0, uTime * 0.07 + 3.0));
+            float rays = smoothstep(-0.1, 0.85, r1 * 0.65 + r2 * 0.35);
+            rays *= 0.75 + 0.25 * sin(uTime * 0.3 + r1 * 4.0);
+            c += uRay * rays * smoothstep(0.38, 0.95, sd);
+          }
 
           // The surface's rippling underside, near the top of the frame.
           float surf = smoothstep(0.3, 0.62, e);

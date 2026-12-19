@@ -9,8 +9,16 @@ import { valleyHeight } from './terrain.ts';
 
 const flat = (g: THREE.BufferGeometry) => {
   const n = g.index ? g.toNonIndexed() : g;
+  if (n !== g) g.dispose();
   n.deleteAttribute('uv');
   return n;
+};
+
+const mergeFlat = (list: THREE.BufferGeometry[]) => {
+  const parts = list.map(flat);
+  const merged = mergeGeometries(parts);
+  parts.forEach((g) => g.dispose());
+  return merged;
 };
 
 // ---------------------------------------------------------- wind turbines
@@ -21,10 +29,10 @@ function buildTurbine() {
   const nacelle = new THREE.CapsuleGeometry(0.85, 3, 4, 10);
   nacelle.rotateX(Math.PI / 2);
   nacelle.translate(0, 32.5, -0.6);
-  const body = mergeGeometries([flat(tower), flat(nacelle)]);
+  const body = mergeFlat([tower, nacelle]);
   const hub = new THREE.SphereGeometry(0.75, 12, 8);
   hub.scale(1, 1, 1.5);
-  const blades = [flat(hub)];
+  const blades: THREE.BufferGeometry[] = [hub];
   for (let i = 0; i < 3; i++) {
     const shape = new THREE.Shape();
     shape.moveTo(-0.35, 0);
@@ -35,9 +43,9 @@ function buildTurbine() {
     shape.quadraticCurveTo(0.6, 2.5, 0.35, 0);
     const b = new THREE.ShapeGeometry(shape, 4);
     b.rotateZ((i / 3) * Math.PI * 2);
-    blades.push(flat(b));
+    blades.push(b);
   }
-  return { body, rotor: mergeGeometries(blades) };
+  return { body, rotor: mergeFlat(blades) };
 }
 
 /** A turbine base; y defaults to the valley floor, s (scale) to 0.75. */
@@ -190,8 +198,8 @@ export function Observatory({ position, cableTo }: { position: Vec3; cableTo?: V
     slit.translate(0, 5.6, 3.6);
     slit.rotateX(-0.6);
     return {
-      white: mergeGeometries([flat(dome), flat(drum), flat(deck), flat(mast)]),
-      glass: mergeGeometries([flat(band), flat(slit)]),
+      white: mergeFlat([dome, drum, deck, mast]),
+      glass: mergeFlat([band, slit]),
     };
   });
   const mats = useDisposable(() => ({

@@ -21,34 +21,43 @@ const ledEmissive = /* glsl */ `
   vec2 cc = (cell + 0.5) * T;
   float r = length(cc);
   float rp = length(p);
-  float a = atan(cc.y, cc.x);
   float inside = step(r, uRadius - 0.42);
   float sq = max(abs(f.x), abs(f.y));
   float tileMask = smoothstep(0.47, 0.39, sq);
   float core = 0.55 + 0.45 * (1.0 - smoothstep(0.0, 0.55, length(f)));
   float b = uBeat;
-  float ph = fract(b);
   float id = hash12(cell);
 
-  float span = uRadius + 1.0;
-  float r0 = r - ph * span;
-  float r1 = r - fract(ph + 0.5) * span;
-  float ripple = exp(-r0 * r0 * 5.0) + 0.3 * exp(-r1 * r1 * 5.0);
-  vec3 cRipple = clubHue(floor(b) * 0.21 + r * 0.04);
+  vec3 led = vec3(0.0);
+  if (uMix.x > 0.001) {
+    float ph = fract(b);
+    float span = uRadius + 1.0;
+    float r0 = r - ph * span;
+    float r1 = r - fract(ph + 0.5) * span;
+    float ripple = exp(-r0 * r0 * 5.0) + 0.3 * exp(-r1 * r1 * 5.0);
+    vec3 cRipple = clubHue(floor(b) * 0.21 + r * 0.04);
+    led += cRipple * ripple * uMix.x;
+  }
+  if (uMix.y > 0.001) {
+    float chk = mod(cell.x + cell.y + floor(b), 2.0);
+    float checker = chk * (0.08 + 0.92 * uPulse) * step(0.25, hash12(cell + floor(b * 0.5))) + (1.0 - chk) * 0.03;
+    vec3 cChk = clubHue(floor(b) * 0.25 + chk * 0.5);
+    led += cChk * checker * uMix.y;
+  }
+  if (uMix.z > 0.001) {
+    float a = atan(cc.y, cc.x);
+    float sw = fract(a / 6.2831853 - b * 0.25);
+    float sweep = pow(sw, 3.0) * smoothstep(0.6, 1.4, r);
+    vec3 cSweep = clubHue(a / 6.2831853 * 2.0 + b * 0.06);
+    led += cSweep * sweep * uMix.z;
+  }
+  if (uMix.w > 0.001) {
+    float sb = floor(b * 2.0);
+    float spk = step(0.7, hash12(cell + sb * 7.13)) * (0.3 + 0.7 * exp(-fract(b * 2.0) * 3.5));
+    vec3 cSpk = clubHue(id + b * 0.1);
+    led += cSpk * spk * uMix.w;
+  }
 
-  float chk = mod(cell.x + cell.y + floor(b), 2.0);
-  float checker = chk * (0.08 + 0.92 * uPulse) * step(0.25, hash12(cell + floor(b * 0.5))) + (1.0 - chk) * 0.03;
-  vec3 cChk = clubHue(floor(b) * 0.25 + chk * 0.5);
-
-  float sw = fract(a / 6.2831853 - b * 0.25);
-  float sweep = pow(sw, 3.0) * smoothstep(0.6, 1.4, r);
-  vec3 cSweep = clubHue(a / 6.2831853 * 2.0 + b * 0.06);
-
-  float sb = floor(b * 2.0);
-  float spk = step(0.7, hash12(cell + sb * 7.13)) * (0.3 + 0.7 * exp(-fract(b * 2.0) * 3.5));
-  vec3 cSpk = clubHue(id + b * 0.1);
-
-  vec3 led = cRipple * ripple * uMix.x + cChk * checker * uMix.y + cSweep * sweep * uMix.z + cSpk * spk * uMix.w;
   vec3 base = vec3(0.006, 0.02, 0.06) * (0.6 + 0.6 * id);
   totalEmissiveRadiance += (base + led * 1.6) * tileMask * core * inside;
 

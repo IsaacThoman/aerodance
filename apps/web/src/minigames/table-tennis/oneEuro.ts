@@ -15,20 +15,37 @@ export class OneEuro {
   private dCutoff: number;
   constructor(minCutoff: number, beta: number, dCutoff = 1) { this.minCutoff = minCutoff; this.beta = beta; this.dCutoff = dCutoff; }
 
-  /** The filtered value of a sample taken at t (seconds). */
+  /** The filtered value of a sample taken at t (seconds). Reuses internal state in place. */
   filter(value: readonly number[], t: number): number[] {
-    if (!this.x || t <= this.t || value.length !== this.x.length || t - this.t > 0.5) {
-      this.x = [...value]; this.dx = value.map(() => 0); this.t = t;
-      return [...this.x];
+    const n = value.length;
+    if (!this.x || t <= this.t || n !== this.x.length || t - this.t > 0.5) {
+      if (!this.x || this.x.length !== n) {
+        this.x = new Array<number>(n);
+        this.dx = new Array<number>(n);
+      }
+      for (let i = 0; i < n; i++) {
+        this.x[i] = value[i];
+        this.dx[i] = 0;
+      }
+      this.t = t;
+      return this.x;
     }
     const dt = t - this.t;
     this.t = t;
     const ad = alpha(this.dCutoff, dt);
-    this.dx = value.map((v, i) => this.dx[i] + ad * ((v - this.x![i]) / dt - this.dx[i]));
-    const speed = Math.hypot(...this.dx);
-    const a = alpha(this.minCutoff + this.beta * speed, dt);
-    this.x = value.map((v, i) => this.x![i] + a * (v - this.x![i]));
-    return [...this.x];
+    const x = this.x;
+    const dx = this.dx;
+    let speedSq = 0;
+    for (let i = 0; i < n; i++) {
+      const d = dx[i] + ad * ((value[i] - x[i]) / dt - dx[i]);
+      dx[i] = d;
+      speedSq += d * d;
+    }
+    const a = alpha(this.minCutoff + this.beta * Math.sqrt(speedSq), dt);
+    for (let i = 0; i < n; i++) {
+      x[i] += a * (value[i] - x[i]);
+    }
+    return x;
   }
   reset() { this.x = null; }
 }

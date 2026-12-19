@@ -355,7 +355,10 @@ export function jellyGeometry(): THREE.BufferGeometry {
   bell.setAttribute('aU', new THREE.BufferAttribute(bu, 1));
   const keep = (g: THREE.BufferGeometry) => {
     for (const name of Object.keys(g.attributes)) if (!['position', 'normal', 'aU'].includes(name)) g.deleteAttribute(name);
-    return g.index ? g.toNonIndexed() : g;
+    if (!g.index) return g;
+    const flat = g.toNonIndexed();
+    g.dispose();
+    return flat;
   };
   const parts = [keep(bell)];
   for (let k = 0; k < 4; k++) {

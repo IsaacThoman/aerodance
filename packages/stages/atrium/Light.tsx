@@ -170,11 +170,14 @@ export function Motes({ uniforms, count = 420 }: { uniforms: AtriumUniforms; cou
  * soft rays turning slowly, and faint bokeh drifting near it. Drawn in screen space, last.
  */
 const glowVertex = /* glsl */ `
+uniform float uTime;
 uniform vec3 uSunDir;
 varying vec2 vNdc;
 varying vec2 vSun;
 varying float vAspect;
 varying float vAhead;
+varying vec4 vBokeh[6];
+float hash11(float p) { p = fract(p * 0.1031); p *= p + 33.33; p *= p + p; return fract(p); }
 void main() {
   vNdc = position.xy;
   // Where the sun is on screen, wherever the camera is looking (and however its picture is shifted).
@@ -183,6 +186,14 @@ void main() {
   vAhead = step(1e-3, sun.w);
   vSun = sun.xy / max(sun.w, 1e-3);
   vAspect = projectionMatrix[1][1] / projectionMatrix[0][0];
+  vec2 sunScaled = vSun * vec2(vAspect, 1.0);
+  for (int i = 0; i < 6; i++) {
+    float fi = float(i);
+    vec2 c = sunScaled + vec2(-0.25 - 0.32 * hash11(fi + 1.0), -0.15 - 0.4 * hash11(fi + 7.0));
+    c += vec2(sin(uTime * 0.05 + fi * 2.0), cos(uTime * 0.04 + fi * 3.0)) * 0.05;
+    float rad = 0.04 + 0.05 * hash11(fi + 3.0);
+    vBokeh[i] = vec4(c, rad, hash11(fi + 5.0));
+  }
   gl_Position = vec4(position.xy, 0.0, 1.0);
 }
 `;
@@ -193,7 +204,7 @@ varying vec2 vNdc;
 varying vec2 vSun;
 varying float vAspect;
 varying float vAhead;
-float hash11(float p) { p = fract(p * 0.1031); p *= p + 33.33; p *= p + p; return fract(p); }
+varying vec4 vBokeh[6];
 void main() {
   vec2 d = (vNdc - vSun) * vec2(vAspect, 1.0);
   float r = length(d);
@@ -202,13 +213,11 @@ void main() {
   float rays = pow(max(sin(a * 7.0 + uTime * 0.03) * 0.5 + 0.5, 0.0), 6.0) + pow(max(sin(a * 11.0 - uTime * 0.02 + 1.3) * 0.5 + 0.5, 0.0), 8.0) * 0.6;
   col += vec3(1.0, 0.95, 0.85) * rays * exp(-r * 1.3) * 0.12;
   // Bokeh: soft hexagon-free discs drifting about the sun.
+  vec2 p = vNdc * vec2(vAspect, 1.0);
   for (int i = 0; i < 6; i++) {
-    float fi = float(i);
-    vec2 c = vSun * vec2(vAspect, 1.0) + vec2(-0.25 - 0.32 * hash11(fi + 1.0), -0.15 - 0.4 * hash11(fi + 7.0));
-    c += vec2(sin(uTime * 0.05 + fi * 2.0), cos(uTime * 0.04 + fi * 3.0)) * 0.05;
-    float rad = 0.04 + 0.05 * hash11(fi + 3.0);
-    float disc = smoothstep(rad, rad * 0.8, length(vNdc * vec2(vAspect, 1.0) - c));
-    vec3 tint = mix(vec3(0.6, 1.0, 0.9), vec3(1.0, 0.9, 0.7), hash11(fi + 5.0));
+    vec4 b = vBokeh[i];
+    float disc = smoothstep(b.z, b.z * 0.8, length(p - b.xy));
+    vec3 tint = mix(vec3(0.6, 1.0, 0.9), vec3(1.0, 0.9, 0.7), b.w);
     col += tint * disc * 0.05;
   }
   gl_FragColor = vec4(col * vAhead, 1.0);

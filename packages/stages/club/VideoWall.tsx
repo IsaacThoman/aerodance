@@ -28,7 +28,6 @@ void main() {
   vec2 p = vec2((0.5 - vUv.x) * uSize.x, vUv.y * uSize.y);   // centered x, y from bottom
   vec2 q = vec2(p.x, p.y - uSize.y * 0.52);
   float b = uBeat;
-  float ph = fract(b);
 
   // Deep gradient with slow aurora-like color waves.
   float wave = sin(p.x * 0.35 + uTime * 0.25) * 0.5 + sin(p.x * 0.17 - p.y * 0.3 + uTime * 0.18) * 0.5;
@@ -44,10 +43,13 @@ void main() {
   float strobe = 1.0 - uSteady;
   col = mix(col, orbCol * (0.45 + 0.35 * uPulse) + shine * 0.7, orb);
   col += vec3(0.4, 0.9, 1.0) * exp(-pow((r - 1.12) * 9.0, 2.0)) * 1.2;
-  for (int i = 0; i < 3; i++) {
-    float rr = 1.2 + fract(ph + float(i) / 3.0) * 6.0;
-    float fade = 1.0 - fract(ph + float(i) / 3.0);
-    col += clubHue(floor(b) * 0.2 + float(i) * 0.15) * exp(-pow((r - rr) * 5.0, 2.0)) * fade * fade * 0.9 * strobe;
+  if (strobe > 0.001) {
+    float ph = fract(b);
+    for (int i = 0; i < 3; i++) {
+      float rr = 1.2 + fract(ph + float(i) / 3.0) * 6.0;
+      float fade = 1.0 - fract(ph + float(i) / 3.0);
+      col += clubHue(floor(b) * 0.2 + float(i) * 0.15) * exp(-pow((r - rr) * 5.0, 2.0)) * fade * fade * 0.9 * strobe;
+    }
   }
 
   // Glossy swooshes.

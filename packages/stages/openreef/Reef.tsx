@@ -401,8 +401,10 @@ void main() {
   vec3 sunC = uUnderSunColor * exp(-depth * vec3(0.05, 0.018, 0.01));
   float diff = max(dot(n, L), 0.0);
   vec3 col = sand * (mix(uUnderGround, uUnderSky, n.y * 0.5 + 0.5) * 0.6 + sunC * diff * 0.36);
-  float c = caustics(vWorld, uUnderSun, uSurfaceY, uTime);
-  c = mix(c, 0.3, smoothstep(16.0, 50.0, dist));
+  float c = 0.3;
+  if (dist < 50.0) {
+    c = mix(caustics(vWorld, uUnderSun, uSurfaceY, uTime), 0.3, smoothstep(16.0, 50.0, dist));
+  }
   col += sand * sunC * c * 0.95;
   col = underwaterFog(col, vWorld);
   gl_FragColor = vec4(col, 1.0);

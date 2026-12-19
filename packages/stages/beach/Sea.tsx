@@ -88,18 +88,20 @@ void main() {
   col += uSunCol * glint * smoothstep(0.02, 0.4, spec) * (5.0 + 3.0 * uBeat) * (1.0 - smoothstep(0.4, 3.0, foot));
 
   // Foam: breakers rolling in over the shallows and the swash edge.
-  // Breakers: a sharp leading edge with a trailing wash of foam behind it.
-  float wf = fract((depth0 * 8.0 + t * 1.1 + snoise(p * 0.09) * 1.4) / 6.2831853);
-  float crest = smoothstep(0.0, 0.05, wf) * (1.0 - smoothstep(0.05, 0.3, wf));
-  float lace = smoothstep(-0.35, 0.6, snoise(p * vec2(0.55, 0.9) + vec2(t * 0.12, -t * 0.3)));
-  float zone = (1.0 - smoothstep(0.5, 1.8, depth0)) * smoothstep(0.03, 0.2, depth0);
-  float foam = crest * mix(0.45, 1.0, lace) * zone;
-  // Swash: a lacy band where the water thins out over the sand.
-  float edge = 1.0 - smoothstep(0.0, 0.11, depth);
-  float edgeLace = smoothstep(-0.3, 0.5, snoise(p * 1.3 + vec2(0.0, t * 0.4)));
-  foam = max(foam, edge * (0.55 + 0.45 * edgeLace));
-  foam *= 1.0 - smoothstep(0.6, 4.0, foot);
-  col = mix(col, uFoam, clamp(foam, 0.0, 1.0) * 0.9);
+  if (depth0 < 2.0 && foot < 4.0) {
+    // Breakers: a sharp leading edge with a trailing wash of foam behind it.
+    float wf = fract((depth0 * 8.0 + t * 1.1 + snoise(p * 0.09) * 1.4) / 6.2831853);
+    float crest = smoothstep(0.0, 0.05, wf) * (1.0 - smoothstep(0.05, 0.3, wf));
+    float lace = smoothstep(-0.35, 0.6, snoise(p * vec2(0.55, 0.9) + vec2(t * 0.12, -t * 0.3)));
+    float zone = (1.0 - smoothstep(0.5, 1.8, depth0)) * smoothstep(0.03, 0.2, depth0);
+    float foam = crest * mix(0.45, 1.0, lace) * zone;
+    // Swash: a lacy band where the water thins out over the sand.
+    float edge = 1.0 - smoothstep(0.0, 0.11, depth);
+    float edgeLace = smoothstep(-0.3, 0.5, snoise(p * 1.3 + vec2(0.0, t * 0.4)));
+    foam = max(foam, edge * (0.55 + 0.45 * edgeLace));
+    foam *= 1.0 - smoothstep(0.6, 4.0, foot);
+    col = mix(col, uFoam, clamp(foam, 0.0, 1.0) * 0.9);
+  }
 
   gl_FragColor = vec4(applyHaze(col, vWorld), 1.0);
 }

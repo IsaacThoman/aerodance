@@ -9,6 +9,7 @@ export const club = {
   uPulse: { value: 0 }, // 1 on the beat, decaying
   uBallPos: { value: new THREE.Vector3(0, 6.0, 0.4) },
   uBallRot: { value: 0 },
+  uBallCosSin: { value: new THREE.Vector2(1, 0) },
   uDots: { value: 1 }, // mirror-ball dot intensity
   uCalm: { value: 0 }, // 1 during the preview and the song: no confetti
   uSteady: { value: 0 }, // 1 in the game (preview, song and results): nothing flashes on the beat
@@ -26,7 +27,9 @@ export function tickClub(t: number, delta: number) {
   club.uTime.value = t;
   club.uBeat.value = beat.beat + beat.phase;
   club.uPulse.value = THREE.MathUtils.lerp(beat.pulse, PULSE_MEAN, club.uSteady.value);
-  club.uBallRot.value = t * 0.22;
+  const rot = t * 0.22;
+  club.uBallRot.value = rot;
+  club.uBallCosSin.value.set(Math.cos(rot), Math.sin(rot));
   club.uDots.value = 0.85 + 0.25 * club.uPulse.value;
 }
 

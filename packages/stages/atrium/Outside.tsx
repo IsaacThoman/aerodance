@@ -1,3 +1,4 @@
+import { useMemo } from 'react';
 import * as THREE from 'three';
 import { useDisposable } from '../shared/hooks.ts';
 import { shaderMaterial, uniform } from '../shared/glsl.ts';
@@ -83,7 +84,7 @@ void main() {
 
 /** Cumulus billboards round the sky, drifting by on the backdrop clock. */
 export function Clouds({ uniforms, count = 21 }: { uniforms: AtriumUniforms; count?: number }) {
-  const texture = useDisposable(() => makeCloudAtlas(11));
+  const texture = useMemo(() => makeCloudAtlas(11), []);
   const geometry = useDisposable(() => {
     const rand = makeRandom(57);
     const cloud = new Float32Array(count * 4);

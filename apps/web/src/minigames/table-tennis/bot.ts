@@ -149,22 +149,42 @@ export function serveFlight(from: V3, vel: V3): ServeFlight | null {
 export function botServe(from: V3, level: BotLevel = 'medium', rand: () => number = Math.random, hand: 'left' | 'right' = 'right'): ServeFlight | null {
   const { time, aim } = BOT_SERVES[level];
   const target = v3(aim.x * forehandX(hand) + (rand() * 2 - 1) * aim.spread, 0, aim.near + rand() * (aim.far - aim.near));
-  let best: { serve: ServeFlight; score: number } | null = null;
-  for (let share = 0.2; share <= 0.75; share += 0.05) {
-    // The first bounce, a share of the way from `from` to the spot (along z), on the far half.
-    const z = from.z + (target.z - from.z) * share;
-    if (z > -0.15 || z < -TABLE.halfLength + 0.08) continue;
-    const k = (z - from.z) / (target.z - from.z);
-    const first = v3(from.x + (target.x - from.x) * k, 0, z);
-    for (let flight = 0.14; flight <= 0.5; flight += 0.03) {
-      const vel = aimShot(from, first, flight);
-      const serve = vel && serveFlight(from, vel);
-      if (!serve) continue;
-      const score = Math.hypot(serve.second.x - target.x, serve.second.z - target.z) + 0.25 * Math.abs(serve.t - time);
-      if (!best || score < best.score) best = { serve, score };
+  const dz = target.z - from.z;
+  const dx = target.x - from.x;
+  let best: { serve: ServeFlight; score: number; share: number; flight: number } | null = null;
+  const tryPair = (share: number, flight: number) => {
+    const z = from.z + dz * share;
+    if (z > -0.15 || z < -TABLE.halfLength + 0.08) return;
+    const first = v3(from.x + dx * share, 0, z);
+    const vel = aimShot(from, first, flight);
+    const serve = vel && serveFlight(from, vel);
+    if (!serve) return;
+    const score = Math.hypot(serve.second.x - target.x, serve.second.z - target.z) + 0.25 * Math.abs(serve.t - time);
+    if (!best || score < best.score) best = { serve, score, share, flight };
+  };
+  // Coarse grid first (4 × 5 = 20 pairs), then refine locally around the winner at fine spacing (0.05 × 0.03).
+  for (let share = 0.2; share <= 0.75 + 1e-6; share += 0.15) {
+    for (let flight = 0.14; flight <= 0.5 + 1e-6; flight += 0.09) tryPair(share, flight);
+  }
+  if (best) {
+    const { share: s0, flight: f0 } = best as { serve: ServeFlight; score: number; share: number; flight: number };
+    for (let ds = -0.1; ds <= 0.1 + 1e-6; ds += 0.05) {
+      const share = s0 + ds;
+      if (share < 0.2 - 1e-6 || share > 0.75 + 1e-6) continue;
+      for (let df = -0.06; df <= 0.06 + 1e-6; df += 0.03) {
+        if (Math.abs(ds) < 1e-6 && Math.abs(df) < 1e-6) continue;
+        const flight = f0 + df;
+        if (flight < 0.14 - 1e-6 || flight > 0.5 + 1e-6) continue;
+        tryPair(share, flight);
+      }
+    }
+  } else {
+    // Fallback to full fine grid if the coarse grid missed a narrow valid window.
+    for (let share = 0.2; share <= 0.75 + 1e-6; share += 0.05) {
+      for (let flight = 0.14; flight <= 0.5 + 1e-6; flight += 0.03) tryPair(share, flight);
     }
   }
-  if (best) return best.serve;
+  if (best) return (best as { serve: ServeFlight }).serve;
   // Somewhere it can't bounce one off its own half from: straight onto the player's (as a launcher would).
   const vel = aimServe(from, target, time * 0.7);
   return { vel, first: target, second: target, t: time * 0.7 };

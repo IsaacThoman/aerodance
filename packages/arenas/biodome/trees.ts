@@ -120,7 +120,13 @@ function buildTrees(): Tree[] {
   return trees;
 }
 
-export const TREES: readonly Tree[] = buildTrees();
+let cachedTrees: readonly Tree[] | null = null;
+
+/** Lazily computes and caches the forest's tree layout on first use (never at module import time). */
+export function getTrees(): readonly Tree[] {
+  if (!cachedTrees) cachedTrees = buildTrees();
+  return cachedTrees;
+}
 
 export interface Blob {
   c: THREE.Vector3;

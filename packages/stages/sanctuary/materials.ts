@@ -110,10 +110,12 @@ void cityShade(inout vec3 col, inout float rough, inout float metal, inout vec3 
         plant = lineC(g.x / 4.0, 0.28, fw.x / 4.0) * step(hash12(vec2(strip, seed)), green * 0.7);
       }
     }
-    vec3 leaf = mix(vec3(0.06, 0.26, 0.04), vec3(0.3, 0.6, 0.08), snoise(vWPos * 0.5) * 0.5 + 0.5);
     vec3 frameCol = vec3(0.9, 0.94, 0.96);
     col = mix(gcol, frameCol, frame);
-    col = mix(col, leaf, plant);
+    if (plant > 0.0) {
+      vec3 leaf = mix(vec3(0.06, 0.26, 0.04), vec3(0.3, 0.6, 0.08), snoise(vWPos * 0.5) * 0.5 + 0.5);
+      col = mix(col, leaf, plant);
+    }
     rough = mix(gRough, 0.32, frame);
     rough = mix(rough, 0.9, plant);
     metal = mix(gMetal, 0.04, max(frame, plant));

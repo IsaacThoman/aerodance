@@ -10,10 +10,11 @@ import type { RGB, TaggedPart } from './geometry.ts';
 const TRUNK: RGB = [0.36, 0.24, 0.15];
 
 function blob(radius: number, detail: number, center: THREE.Vector3, squash: Vec3 = [1, 1, 1], lump = 0.12, seed = 0): THREE.BufferGeometry {
-  let g: THREE.BufferGeometry = new THREE.IcosahedronGeometry(radius, detail);
-  g.deleteAttribute('normal');
-  g.deleteAttribute('uv');
-  g = mergeVertices(g);
+  const ico = new THREE.IcosahedronGeometry(radius, detail);
+  ico.deleteAttribute('normal');
+  ico.deleteAttribute('uv');
+  const g = mergeVertices(ico);
+  ico.dispose();
   const p = g.attributes.position;
   const v = new THREE.Vector3();
   for (let i = 0; i < p.count; i++) {

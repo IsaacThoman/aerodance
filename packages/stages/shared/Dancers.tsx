@@ -117,7 +117,15 @@ export default function Dancers({ motion, playback, routine, position = [0, 0, 0
       const spot = spots.current[i];
       if (!spot) continue;
       feet.setFromMatrixPosition(spot.matrixWorld).project(camera);
-      dancerFeet[i] = { x: (feet.x + 1) / 2, y: (1 - feet.y) / 2 };
+      const x = (feet.x + 1) / 2;
+      const y = (1 - feet.y) / 2;
+      const slot = dancerFeet[i];
+      if (slot) {
+        slot.x = x;
+        slot.y = y;
+      } else {
+        dancerFeet[i] = { x, y };
+      }
     }
   });
   useEffect(() => () => { dancerFeet.length = 0; }, []);

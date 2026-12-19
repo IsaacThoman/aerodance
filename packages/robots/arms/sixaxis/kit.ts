@@ -72,9 +72,11 @@ export class Parts {
     return this;
   }
 
-  /** Adds every part of `other`, moved by `at`. */
+  /** Moves every part of `other` into this collector (consuming `other`), moved by `at`. */
   include(other: Parts, at?: Placement | THREE.Matrix4): this {
-    for (const [mat, list] of other.lists) for (const g of list) this.add(mat, g.clone(), at);
+    if (other === this) return this;
+    for (const [mat, list] of other.lists) for (const g of list) this.add(mat, g, at);
+    other.lists.clear();
     return this;
   }
 

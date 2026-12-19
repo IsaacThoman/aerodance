@@ -1,3 +1,4 @@
+import { useLayoutEffect, useRef } from 'react';
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { useDisposable } from '../../stages/shared/hooks.ts';
@@ -201,6 +202,8 @@ export function Props() {
     }
     towel.computeVertexNormals();
     const balls = heap(parts.bowl.x, parts.bowl.y, parts.bowl.z);
+    const whiteBalls = balls.filter((b) => !b[3]);
+    const orangeBalls = balls.filter((b) => b[3]);
     const sphere = new THREE.SphereGeometry(TABLE.ball / 2, 12, 8);
     return {
       towel,
@@ -208,11 +211,16 @@ export function Props() {
       globes: merge(parts.lamps.map((p) => new THREE.SphereGeometry(0.11, 18, 12).translate(p.x, p.y, p.z))),
       halos: halos(parts.lamps),
       sphere,
-      balls,
+      whiteBalls,
+      orangeBalls,
     };
   });
-  const whiteBalls = geo.balls.filter((b) => !b[3]);
-  const orangeBalls = geo.balls.filter((b) => b[3]);
+  const whiteBallsRef = useRef<THREE.InstancedMesh>(null);
+  const orangeBallsRef = useRef<THREE.InstancedMesh>(null);
+  useLayoutEffect(() => {
+    placeBalls(whiteBallsRef.current, geo.whiteBalls);
+    placeBalls(orangeBallsRef.current, geo.orangeBalls);
+  }, [geo]);
   return (
     <>
       <mesh geometry={parts.white} material={materials.white} castShadow receiveShadow />
@@ -220,8 +228,8 @@ export function Props() {
       <mesh geometry={parts.soil} material={materials.soil} receiveShadow />
       <mesh geometry={parts.bottles} material={materials.bottles} />
       <mesh geometry={geo.bowlGlass} material={materials.glass} renderOrder={52} />
-      <instancedMesh args={[geo.sphere, materials.ballWhite, whiteBalls.length]} ref={(m) => placeBalls(m, whiteBalls)} />
-      <instancedMesh args={[geo.sphere, materials.ballOrange, orangeBalls.length]} ref={(m) => placeBalls(m, orangeBalls)} />
+      <instancedMesh ref={whiteBallsRef} args={[geo.sphere, materials.ballWhite, geo.whiteBalls.length]} />
+      <instancedMesh ref={orangeBallsRef} args={[geo.sphere, materials.ballOrange, geo.orangeBalls.length]} />
       {/* Towels over the benches. */}
       <mesh geometry={geo.towel} material={materials.towelA} position={[4.62, 0.475, -1.85]} rotation={[0, -Math.PI / 2, 0]} castShadow />
       <mesh geometry={geo.towel} material={materials.towelB} position={[-4.62, 0.475, -2.0]} rotation={[0, Math.PI / 2, 0]} castShadow />

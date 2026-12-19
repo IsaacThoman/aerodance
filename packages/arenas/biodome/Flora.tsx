@@ -7,7 +7,7 @@ import { BED, FALL, HUB, PLANTERS, PLANTER_TOP, POOL, SHELF, bedPoint, onDeck } 
 import { LEAF, Leaves, type LeafSpec } from './Leaves.tsx';
 import { floorHeight, treeMaterial, woody } from './Forest.tsx';
 import { LIGHT, fx, instanced, limb, merge } from './shading.ts';
-import { TREES, crownBlobs, fromCentre, inRocks, type Tree } from './trees.ts';
+import { crownBlobs, fromCentre, getTrees, inRocks, type Tree } from './trees.ts';
 
 // The plants: palms and tree ferns round the deck and the pool, bananas, elephant ears and
 // red-hearted bromeliads on the rocks, monsteras and tree ferns in the deck's planters, leaves
@@ -132,9 +132,10 @@ function buildFlora(): Flora {
       arch.push(new THREE.Vector3(x + Math.sin(facing) * reach * t, y + Math.sin(t * 2.2) * 0.45 * size, z + Math.cos(facing) * reach * t));
     }
     for (let i = 1; i < arch.length; i++) wood.push(woody(limb(arch[i - 1], arch[i], 0.008, 0.007, 4), GREEN_STEM));
+    const curve = new THREE.CatmullRomCurve3(arch);
     for (let i = 0; i < n; i++) {
       const t = 0.4 + (0.6 * i) / Math.max(1, n - 1);
-      const p = new THREE.CatmullRomCurve3(arch).getPoint(t);
+      const p = curve.getPoint(t);
       flowers.push({ x: p.x, y: p.y - 0.03, z: p.z, yaw: facing + rand.range(-0.5, 0.5), pitch: rand.range(-0.2, 0.25), size: 0.1 * size * rand.range(0.85, 1.15), hue, seed: seed() });
     }
     // Its broad, waxy leaves at the foot.
@@ -243,7 +244,8 @@ function buildFlora(): Flora {
   palm(13.6, -9, 14.5, 13.5, 1.8, -2.4);
 
   // --- Vines hanging from the giant trees' crowns, epiphytes and orchids on their trunks.
-  const giants = TREES.slice(0, 3);
+  const trees = getTrees();
+  const giants = trees.slice(0, 3);
   for (const t of giants) {
     for (let i = 0; i < 14; i++) {
       const a = rand.range(0, Math.PI * 2);
@@ -265,7 +267,7 @@ function buildFlora(): Flora {
   }
 
   // --- Leaves over the near crowns, so their silhouettes break up into foliage.
-  for (const t of TREES) {
+  for (const t of trees) {
     if (t.under || fromCentre(t) > 30) continue;
     crownLeaves(t, rand, leaves);
   }
