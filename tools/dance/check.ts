@@ -4,7 +4,6 @@
 // deliberate difference from the video can be fine, so nothing here changes the dance.
 import { LIMBS, angleBetween, limbDirections } from '../../packages/score/features.ts';
 import type { LimbDirections } from '../../packages/score/features.ts';
-import type { Landmark } from '../../packages/pose/choreography.ts';
 import { createEvaluator, isKeyed } from './evaluate.ts';
 import { aspectOf, baseLayer, MID_JOINTS } from './format.ts';
 import type { Dance, Dancer, PointControl } from './format.ts';
@@ -97,8 +96,8 @@ export function checkDance(dance: Dance, { tracking, range, stepMs = 1000 / 60 }
     const tracked = trackingFor(dance, dancer, tracking);
     const runs = new Runs(), slow = new Runs(150, 100), drift = new Runs(1, 0);
     let prev: RigPose | null = null, prevT = 0;
-    const samples: { t: number; rig: RigPose; landmarks: Landmark[] }[] = [];
-    for (let t = start; t <= end + 1e-6; t += stepMs) samples.push({ t, rig: evaluator.rig(t), landmarks: evaluator.landmarks(t) });
+    const samples: { t: number; rig: RigPose }[] = [];
+    for (let t = start; t <= end + 1e-6; t += stepMs) samples.push({ t, rig: evaluator.rig(t) });
     const floorY = median(samples.map(s => Math.max(s.rig.points.leftAnkle[1], s.rig.points.rightAnkle[1])));
     const make = (kind: string, severity: Severity, control: string | null, message: (w: number, d: string) => string, fix: string | null) =>
       (r: { start: number; end: number; worst: number; detail: string }): Finding => ({ kind, severity, dancer: dancer.id, control,
@@ -152,15 +151,18 @@ export function checkDance(dance: Dance, { tracking, range, stepMs = 1000 / 60 }
     // Compare with the tracked video.
     if (tracked) {
       const windowMs = 500;
+      let si = 0;
       for (let w = start; w < end; w += windowMs) {
+        while (si < samples.length && samples[si].t < w) si++;
         let sum = 0, mirroredSum = 0, n = 0, worst = '', worstDeg = 0;
-        for (const s of samples) {
-          if (s.t < w || s.t >= w + windowMs) continue;
+        for (; si < samples.length && samples[si].t < w + windowMs; si++) {
+          const s = samples[si];
           const live = tracked.data.poseAt(tracked.slot, songToVideo(dance, s.t));
           if (!live) continue;
           const usable = live.map(l => l.confidence === null || l.confidence >= 0.5);
           const ref = limbDirections(live, aspect, usable);
-          const e = directionError(limbDirections(s.landmarks, aspect, usableAll), ref);
+          const landmarks = rigToLandmarks(s.rig, body, aspect);
+          const e = directionError(limbDirections(landmarks, aspect, usableAll), ref);
           const m = directionError(limbDirections(rigToLandmarks(mirrorRig(s.rig, s.rig.points.leftHip[0] / 2 + s.rig.points.rightHip[0] / 2), body, aspect), aspect, usableAll), ref);
           if (!e || !m) continue;
           sum += e.mean; mirroredSum += m.mean; n++;

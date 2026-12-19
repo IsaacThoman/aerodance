@@ -55,6 +55,12 @@ export function useDance(): DanceStore {
   const current = useRef<Dance | null>(null), shownJson = useRef('');
   // Edits waiting to be saved: the queue they run in, how many, and what they add up to.
   const queue = useRef<Promise<unknown>>(Promise.resolve()), waiting = useRef(0), optimistic = useRef<Dance | null>(null);
+  const pendingPreview = useRef<unknown[] | null>(null), previewFrame = useRef(0);
+  const cancelPreview = useCallback(() => {
+    pendingPreview.current = null;
+    if (previewFrame.current) { cancelAnimationFrame(previewFrame.current); previewFrame.current = 0; }
+  }, []);
+  useEffect(() => cancelPreview, [cancelPreview]);
   const refresh = useCallback(async () => {
     const [next, steps] = await Promise.all([fetchCurrentDance(), history()]);
     setMissing(next === null);
@@ -74,11 +80,12 @@ export function useDance(): DanceStore {
     return null;
   };
   const apply = useCallback((ops: unknown[], label?: string): Promise<ChangeSummary | null> => {
+    cancelPreview();
     if (!current.current) return Promise.resolve(null);
     setError('');
     // Show the result at once, on top of edits not saved yet, when it can be computed here.
     if (!needsTracking(ops)) {
-      try { optimistic.current = applyLocally(optimistic.current ?? current.current, ops).dance; setPreview(optimistic.current); }
+      try { optimistic.current = applyLocally(optimistic.current ?? current.current, ops, {}, { summarize: false }).dance; setPreview(optimistic.current); }
       catch (e) {
         // Nothing changes: drop a drag's preview and show what's saved (and edits still saving).
         setPreview(optimistic.current);
@@ -111,13 +118,24 @@ export function useDance(): DanceStore {
     });
     queue.current = run.catch(() => {});
     return run;
-  }, [refresh]);
+  }, [refresh, cancelPreview]);
   const showPreview = useCallback((ops: unknown[] | null) => {
     const base = optimistic.current ?? current.current;
-    if (!ops || !base) { setPreview(optimistic.current); return; }
-    try { setPreview(applyLocally(base, ops).dance); } catch { /* an impossible drag position: keep the last preview */ }
-  }, []);
+    if (!ops || !base) { cancelPreview(); setPreview(optimistic.current); return; }
+    pendingPreview.current = ops;
+    if (previewFrame.current) return;
+    previewFrame.current = requestAnimationFrame(() => {
+      previewFrame.current = 0;
+      const nextOps = pendingPreview.current;
+      pendingPreview.current = null;
+      const latestBase = optimistic.current ?? current.current;
+      if (!nextOps || !latestBase) return;
+      try { setPreview(applyLocally(latestBase, nextOps, {}, { summarize: false }).dance); }
+      catch { /* an impossible drag position: keep the last preview */ }
+    });
+  }, [cancelPreview]);
   const step = useCallback(async (direction: 'undo' | 'redo') => {
+    cancelPreview();
     await queue.current;
     setError('');
     setBusy(true);
@@ -130,7 +148,7 @@ export function useDance(): DanceStore {
       if (e instanceof ApiError && e.status === 409) { await refresh(); setError('The dance changed elsewhere; try again'); }
       else failed(e);
     } finally { setBusy(false); }
-  }, [refresh]);
+  }, [refresh, cancelPreview]);
   return {
     dance: preview ?? saved, saved, missing, progress, error, notice, busy, history: log, setError, setNotice,
     apply, preview: showPreview, undo: () => step('undo'), redo: () => step('redo'), reload: async () => { await refresh(); },

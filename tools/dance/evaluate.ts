@@ -19,7 +19,7 @@
 //   7. The dancer's style, if any, exaggerates the finished pose for the character (format.ts
 //      Style): longer reach, deeper bounce and sway, more lean, turn and head motion, higher
 //      feet. Base-only evaluators (additive: false), which ops key from, leave it out.
-import { evaluate } from './curves.ts';
+import { tangent } from './curves.ts';
 import type { CurveKey } from './curves.ts';
 import { CONTACT_CONTROLS, GROUPS, MID_JOINTS, POINTS, SCALARS, aspectOf, baseLayer, isGroup, isMidJoint, isPointControl, isScalarControl } from './format.ts';
 import type { AnyKey, Body, Contact, Dance, Dancer, MidJoint, PointControl, PointKey, ScalarControl, ScalarKey, Style } from './format.ts';
@@ -50,14 +50,98 @@ export interface DancerEvaluator {
   rigAt(dancerMs: number): RigPose;
 }
 
-/** Splits point keys into x/y keys and the keys that set z. */
+/** Precomputed Hermite curve with a sequential-scan cursor hint (exact match to curves.ts evaluate). */
+interface CompiledCurve {
+  readonly keys: readonly CurveKey[];
+  readonly size: number;
+  readonly m0: Float64Array;
+  readonly m1: Float64Array;
+  /** 0 = smooth, 1 = linear, 2 = hold. */
+  readonly interps: Uint8Array;
+  lastIndex: number;
+}
+function compileCurve(keys: readonly CurveKey[]): CompiledCurve {
+  const n = keys.length;
+  if (!n) throw Error('A curve needs at least one key');
+  const size = keys[0].v.length, segs = Math.max(0, n - 1);
+  const m0 = new Float64Array(segs * size), m1 = new Float64Array(segs * size);
+  const interps = new Uint8Array(segs);
+  for (let i = 0; i < segs; i++) {
+    const interp = keys[i].interp ?? 'smooth';
+    if (interp === 'linear') interps[i] = 1;
+    else if (interp === 'hold') interps[i] = 2;
+    else {
+      const span = keys[i + 1].t - keys[i].t, base = i * size;
+      for (let c = 0; c < size; c++) {
+        m0[base + c] = tangent(keys, i, 'out', c) * span;
+        m1[base + c] = tangent(keys, i + 1, 'in', c) * span;
+      }
+    }
+  }
+  return { keys, size, m0, m1, interps, lastIndex: 0 };
+}
+function evalCurve(curve: CompiledCurve, t: number, out: number[]): number[] {
+  const { keys, size } = curve, n = keys.length;
+  out.length = size;
+  if (n === 1 || t < keys[0].t) {
+    const v = keys[0].v;
+    for (let c = 0; c < size; c++) out[c] = v[c];
+    return out;
+  }
+  if (t >= keys[n - 1].t) {
+    const v = keys[n - 1].v;
+    for (let c = 0; c < size; c++) out[c] = v[c];
+    return out;
+  }
+  let i = curve.lastIndex;
+  if (!(keys[i].t <= t && t < keys[i + 1].t)) {
+    if (i + 1 < n - 1 && keys[i + 1].t <= t && t < keys[i + 2].t) i++;
+    else if (i > 0 && keys[i - 1].t <= t && t < keys[i].t) i--;
+    else {
+      let lo = 0, hi = n - 1, found = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (keys[mid].t <= t) { found = mid; lo = mid + 1; } else hi = mid - 1;
+      }
+      if (found < 0) { const v = keys[0].v; for (let c = 0; c < size; c++) out[c] = v[c]; return out; }
+      if (found >= n - 1) { const v = keys[n - 1].v; for (let c = 0; c < size; c++) out[c] = v[c]; return out; }
+      i = found;
+    }
+    curve.lastIndex = i;
+  }
+  const a = keys[i];
+  if (t === a.t) {
+    const v = a.v;
+    for (let c = 0; c < size; c++) out[c] = v[c];
+    return out;
+  }
+  const b = keys[i + 1], interp = curve.interps[i];
+  if (interp === 2) {
+    const v = a.v;
+    for (let c = 0; c < size; c++) out[c] = v[c];
+    return out;
+  }
+  const u = (t - a.t) / (b.t - a.t);
+  if (interp === 1) {
+    for (let c = 0; c < size; c++) out[c] = a.v[c] + (b.v[c] - a.v[c]) * u;
+    return out;
+  }
+  const u2 = u * u, u3 = u2 * u;
+  const h00 = 2 * u3 - 3 * u2 + 1, h10 = u3 - 2 * u2 + u, h01 = -2 * u3 + 3 * u2, h11 = u3 - u2;
+  const base = i * size, { m0, m1 } = curve;
+  for (let c = 0; c < size; c++) out[c] = h00 * a.v[c] + h10 * m0[base + c] + h01 * b.v[c] + h11 * m1[base + c];
+  return out;
+}
+
+/** Splits point keys into compiled x/y and optional z curves. */
 function pointCurves(keys: readonly PointKey[]) {
-  const xy: CurveKey[] = keys.map(k => ({ t: k.t, v: [k.v[0], k.v[1]], interp: k.interp, ease: k.ease }));
-  const z: CurveKey[] = keys.filter(k => k.v.length === 3).map(k => ({ t: k.t, v: [k.v[2]!], interp: k.interp, ease: k.ease }));
-  return { xy, z };
+  const xy = compileCurve(keys.map(k => ({ t: k.t, v: [k.v[0], k.v[1]], interp: k.interp, ease: k.ease })));
+  const zKeys: CurveKey[] = keys.filter(k => k.v.length === 3).map(k => ({ t: k.t, v: [k.v[2]!], interp: k.interp, ease: k.ease }));
+  return { xy, z: zKeys.length ? compileCurve(zKeys) : null };
 }
 type PointCurves = ReturnType<typeof pointCurves>;
-const scalarCurve = (keys: readonly ScalarKey[]): CurveKey[] => keys.map(k => ({ t: k.t, v: [k.v], interp: k.interp, ease: k.ease }));
+const scalarCurve = (keys: readonly ScalarKey[]): CompiledCurve => compileCurve(keys.map(k => ({ t: k.t, v: [k.v], interp: k.interp, ease: k.ease })));
+const ZERO3: Vec3 = [0, 0, 0];
 const mid = (a: readonly number[], b: readonly number[]): Vec3 => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2];
 const smoothstep = (u: number) => u <= 0 ? 0 : u >= 1 ? 1 : u * u * (3 - 2 * u);
 
@@ -69,7 +153,7 @@ export function contactWeight(c: Contact, t: number): number {
   return smoothstep(((c.endMs + c.blendMs) - t) / c.blendMs);
 }
 
-interface Additive { weight: number; points: Map<PointControl, PointCurves[]>; scalars: Map<ScalarControl, CurveKey[][]>; }
+interface Additive { weight: number; points: Map<PointControl, PointCurves[]>; scalars: Map<ScalarControl, CompiledCurve[]>; }
 
 export function createEvaluator(dance: Dance, dancer: Dancer, { additive = true, contacts = true, style = additive }: EvaluatorOptions = {}): DancerEvaluator {
   const aspect = aspectOf(dance), body = dancer.body;
@@ -78,7 +162,7 @@ export function createEvaluator(dance: Dance, dancer: Dancer, { additive = true,
   const keysOf = (name: string): AnyKey[] => base[name] ?? [];
   const basePoints = new Map<PointControl, PointCurves>();
   for (const p of POINTS) if (keysOf(p).length) basePoints.set(p, pointCurves(keysOf(p) as PointKey[]));
-  const baseScalars = new Map<ScalarControl, CurveKey[]>();
+  const baseScalars = new Map<ScalarControl, CompiledCurve>();
   for (const s of SCALARS) if (keysOf(s).length) baseScalars.set(s, scalarCurve(keysOf(s) as ScalarKey[]));
 
   // Additive layers, with each group channel resolved to the points it moves directly.
@@ -106,33 +190,35 @@ export function createEvaluator(dance: Dance, dancer: Dancer, { additive = true,
   }
   const scratch: number[] = [];
   const offsetOf = (control: PointControl, t: number): Vec3 => {
-    const d: Vec3 = [0, 0, 0];
+    if (!layers.length) return ZERO3;
+    let dx = 0, dy = 0, dz = 0;
     for (const layer of layers) for (const c of layer.points.get(control) ?? []) {
-      const xy = evaluate(c.xy, t, scratch);
-      d[0] += xy[0] * layer.weight; d[1] += xy[1] * layer.weight;
-      if (c.z.length) d[2] += evaluate(c.z, t, scratch)[0] * layer.weight;
+      const xy = evalCurve(c.xy, t, scratch);
+      dx += xy[0] * layer.weight; dy += xy[1] * layer.weight;
+      if (c.z) dz += evalCurve(c.z, t, scratch)[0] * layer.weight;
     }
-    return d;
+    return [dx, dy, dz];
   };
   const scalarAt = (s: ScalarControl, t: number) => {
     const curve = baseScalars.get(s);
-    let v = curve ? evaluate(curve, t, scratch)[0] : 0;
-    for (const layer of layers) for (const c of layer.scalars.get(s) ?? []) v += evaluate(c, t, scratch)[0] * layer.weight;
+    let v = curve ? evalCurve(curve, t, scratch)[0] : 0;
+    for (const layer of layers) for (const c of layer.scalars.get(s) ?? []) v += evalCurve(c, t, scratch)[0] * layer.weight;
     return v;
   };
 
   // Steps 1-3 for the primary points: base, offsets, then contacts.
   const planted = contacts ? dancer.contacts.filter(c => (CONTACT_CONTROLS as readonly string[]).includes(c.control)) : [];
+  const ankleContacts = planted.filter(c => c.control === 'leftAnkle' || c.control === 'rightAnkle');
   function primary(t: number, withContacts: boolean, withLayers = true): { points: Record<PointControl, Vec3>; turn: number } {
     const points = {} as Record<PointControl, Vec3>;
-    const turn = withLayers ? scalarAt('turn', t) : baseScalars.get('turn') ? evaluate(baseScalars.get('turn')!, t, scratch)[0] : 0;
+    const turn = withLayers ? scalarAt('turn', t) : baseScalars.get('turn') ? evalCurve(baseScalars.get('turn')!, t, scratch)[0] : 0;
     // Shoulders and hips first: limbs without a keyed depth take theirs.
     for (const p of ['leftShoulder', 'rightShoulder', 'leftHip', 'rightHip', 'leftWrist', 'rightWrist', 'leftAnkle', 'rightAnkle'] as const) {
       const curves = basePoints.get(p);
-      const xy = curves ? evaluate(curves.xy, t, scratch) : neutral.points[p];
+      const xy = curves ? evalCurve(curves.xy, t, scratch) : neutral.points[p];
       const x = xy[0], y = xy[1];
-      const z = curves?.z.length ? evaluate(curves.z, t, scratch)[0] : turnDepth(p, turn, body, aspect, points);
-      const d = withLayers ? offsetOf(p, t) : [0, 0, 0];
+      const z = curves?.z ? evalCurve(curves.z, t, scratch)[0] : turnDepth(p, turn, body, aspect, points);
+      const d = withLayers ? offsetOf(p, t) : ZERO3;
       points[p] = [x + d[0], y + d[1], z + d[2]];
     }
     if (withContacts) for (const c of planted) {
@@ -148,6 +234,33 @@ export function createEvaluator(dance: Dance, dancer: Dancer, { additive = true,
     const at = primary(c.startMs, false).points[c.control];
     anchors.set(c.id, c.position ? [c.position[0], c.position[1], c.position[2] ?? at[2]] : at);
   }
+  // Minimal XY-only helpers for createStyler's neighbourhood samples (avoids evaluating all 8 primary channels).
+  const pointXY = (p: PointControl, t: number): [number, number] => {
+    const curves = basePoints.get(p);
+    const xy = curves ? evalCurve(curves.xy, t, scratch) : neutral.points[p];
+    const x = xy[0], y = xy[1];
+    let dx = 0, dy = 0;
+    for (const layer of layers) for (const c of layer.points.get(p) ?? []) {
+      const d = evalCurve(c.xy, t, scratch);
+      dx += d[0] * layer.weight; dy += d[1] * layer.weight;
+    }
+    return [x + dx, y + dy];
+  };
+  const anklesAt = (t: number): { leftAnkle: [number, number]; rightAnkle: [number, number] } => {
+    const out = { leftAnkle: pointXY('leftAnkle', t), rightAnkle: pointXY('rightAnkle', t) };
+    for (const c of ankleContacts) {
+      const w = contactWeight(c, t);
+      if (w <= 0) continue;
+      const anchor = anchors.get(c.id)!, p = out[c.control as 'leftAnkle' | 'rightAnkle'];
+      p[0] += (anchor[0] - p[0]) * w;
+      p[1] += (anchor[1] - p[1]) * w;
+    }
+    return out;
+  };
+  const hipsAt = (t: number): [number, number] => {
+    const l = pointXY('leftHip', t), r = pointXY('rightHip', t);
+    return [(l[0] + r[0]) / 2, (l[1] + r[1]) / 2];
+  };
 
   // Step 4: the head's keys as offsets from the base layer's shoulder midpoint at each key, so
   // the head follows whatever moves the shoulders afterwards (offsets, contacts).
@@ -159,13 +272,13 @@ export function createEvaluator(dance: Dance, dancer: Dancer, { additive = true,
   })) : null;
 
   // Step 5: elbow and knee keys as limb-relative values, against the base layer's limb ends.
-  const limbCurves = new Map<MidJoint, CurveKey[]>();
+  const limbCurves = new Map<MidJoint, CompiledCurve>();
   for (const joint of MIDS) {
     const keys = keysOf(joint) as PointKey[];
     if (!keys.length) continue;
     const [a, b] = MID_JOINTS[joint];
     let lastAngle: number | null = null;
-    limbCurves.set(joint, keys.map(k => {
+    limbCurves.set(joint, compileCurve(keys.map(k => {
       const p = primary(k.t, false, false).points;
       const start = p[a], end = p[b];
       // Without a keyed depth, the joint sits on the line between its ends.
@@ -177,15 +290,15 @@ export function createEvaluator(dance: Dance, dancer: Dancer, { additive = true,
       if (lastAngle !== null) bone.angle = lastAngle + Math.atan2(Math.sin(bone.angle - lastAngle), Math.cos(bone.angle - lastAngle));
       lastAngle = bone.angle;
       return { t: k.t, v: [rel.l1, rel.l2, rel.side, rel.dz, bone.angle, bone.length], interp: k.interp, ease: k.ease };
-    }));
+    })));
   }
 
   function rigAt(t: number): RigPose {
     const { points, turn } = primary(t, true);
     const p = points, s = mid(p.leftShoulder, p.rightShoulder);
     if (headCurves) {
-      const o = evaluate(headCurves.xy, t, scratch), ox = o[0], oy = o[1];
-      const oz = headCurves.z.length ? evaluate(headCurves.z, t, scratch)[0] : 0;
+      const o = evalCurve(headCurves.xy, t, scratch), ox = o[0], oy = o[1];
+      const oz = headCurves.z ? evalCurve(headCurves.z, t, scratch)[0] : 0;
       points.head = [s[0] + ox, s[1] + oy, s[2] + oz];
     } else {
       // A neck's length up the torso's axis.
@@ -200,7 +313,7 @@ export function createEvaluator(dance: Dance, dancer: Dancer, { additive = true,
       const [a, b] = MID_JOINTS[joint], curve = limbCurves.get(joint);
       let j: Vec3;
       if (curve) {
-        const v = evaluate(curve, t, scratch);
+        const v = evalCurve(curve, t, scratch);
         j = limbIK(points[a], points[b], { l1: v[0], l2: v[1], side: v[2], dz: v[3] }, aspect);
         // Both placements are exact at the keys; the bone takes over where the solve can't be
         // trusted (the limb folded, its ends close together).
@@ -214,8 +327,8 @@ export function createEvaluator(dance: Dance, dancer: Dancer, { additive = true,
     return styler ? styler(pose, t) : pose;
   }
   // The head's resting angles: its keys' medians. Style grows the head's motion about them.
-  const rest = (c: ScalarControl) => { const v = (baseScalars.get(c) ?? []).map(k => k.v[0]).sort((a, b) => a - b); return v.length ? v[v.length >> 1] : 0; };
-  const styler = style && dancer.style ? createStyler(dancer.style, dance.song.bpm, body, aspect, t => primary(t, true).points,
+  const rest = (c: ScalarControl) => { const v = (baseScalars.get(c)?.keys ?? []).map(k => k.v[0]).sort((a, b) => a - b); return v.length ? v[v.length >> 1] : 0; };
+  const styler = style && dancer.style ? createStyler(dancer.style, dance.song.bpm, body, aspect, { anklesAt, hipsAt },
     { headYaw: rest('headYaw'), headPitch: rest('headPitch'), headRoll: rest('headRoll') }) : null;
   return {
     dancer, aspect,
@@ -243,7 +356,11 @@ const LEAN_FADE = [0.6, 1.2] as const;
 const STYLE_TURN_LIMIT = 80;
 const grow = (v: number, k: number, rest = 0) =>
   Math.abs(v) >= STYLE_TURN_LIMIT ? v : Math.max(-STYLE_TURN_LIMIT, Math.min(STYLE_TURN_LIMIT, rest + (v - rest) * k));
-function createStyler(style: Style, bpm: number | null, body: Body, aspect: number, context: (t: number) => Record<PointControl, Vec3>,
+interface StylerContext {
+  anklesAt(t: number): { leftAnkle: [number, number]; rightAnkle: [number, number] };
+  hipsAt(t: number): [number, number];
+}
+function createStyler(style: Style, bpm: number | null, body: Body, aspect: number, { anklesAt, hipsAt }: StylerContext,
   rest: { headYaw: number; headPitch: number; headRoll: number }) {
   const on = (k: keyof Style) => Math.abs(style[k] - 1) > STYLE_EPS;
   const beat = bpm ? 60000 / bpm : 500;
@@ -253,8 +370,21 @@ function createStyler(style: Style, bpm: number | null, body: Body, aspect: numb
   const UPPER: readonly PointControl[] = ['head', 'leftShoulder', 'rightShoulder', 'leftElbow', 'rightElbow', 'leftWrist', 'rightWrist', 'leftHip', 'rightHip'];
   const ARMS = [['leftShoulder', 'leftElbow', 'leftWrist'], ['rightShoulder', 'rightElbow', 'rightWrist']] as const;
   const LEGS = [['leftHip', 'leftKnee', 'leftAnkle'], ['rightHip', 'rightKnee', 'rightAnkle']] as const;
+  // Consecutive 60 Hz sweeps share 12 of 13 floor samples (spaced 250 ms = 15 frames apart).
+  const floorCache = new Map<number, number>();
+  const floorAt = (sampleT: number): number => {
+    const key = Math.round(sampleT * 1000);
+    let y = floorCache.get(key);
+    if (y === undefined) {
+      const a = anklesAt(sampleT);
+      y = Math.max(a.leftAnkle[1], a.rightAnkle[1]);
+      if (floorCache.size >= 512) floorCache.delete(floorCache.keys().next().value!);
+      floorCache.set(key, y);
+    }
+    return y;
+  };
   return (pose: RigPose, t: number): RigPose => {
-    const P = Object.fromEntries(Object.entries(pose.points).map(([k, v]) => [k, [...v]])) as Record<PointControl, Vec3>;
+    const P = pose.points;
     // Turn: depth only; arms follow their shoulder and legs their hip.
     let turn = pose.turn;
     if (on('turn')) {
@@ -270,11 +400,8 @@ function createStyler(style: Style, bpm: number | null, body: Body, aspect: numb
     // so the thigh and shin keep their directions: the character shows only the foot.
     if (on('lift')) {
       let floor = -Infinity;
-      for (let i = -6; i <= 6; i++) {
-        const c = context(t + i * 250);
-        floor = Math.max(floor, c.leftAnkle[1], c.rightAnkle[1]);
-      }
-      const before = context(t - 40), after = context(t + 40);
+      for (let i = -6; i <= 6; i++) floor = Math.max(floor, floorAt(t + i * 250));
+      const before = anklesAt(t - 40), after = anklesAt(t + 40);
       for (const [h, k, a] of LEGS) {
         const height = floor - P[a][1], drop = P[a][1] - P[h][1];
         // A foot travelling fast near the floor is stepping: it rises with its speed.
@@ -293,7 +420,7 @@ function createStyler(style: Style, bpm: number | null, body: Body, aspect: numb
     if (on('bounce') || on('sway')) {
       let wx = 0, wy = 0, sum = 0;
       for (let i = -4; i <= 4; i++) {
-        const w = 5 - Math.abs(i), h = hipsOf(context(t + i * beat / 4));
+        const w = 5 - Math.abs(i), h = hipsAt(t + i * beat / 4);
         wx += h[0] * w; wy += h[1] * w; sum += w;
       }
       const h = hipsOf(P);

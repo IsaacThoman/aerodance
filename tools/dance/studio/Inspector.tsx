@@ -1,6 +1,6 @@
 // The right-hand panels: the selected dancer and control at the playhead (values to type,
 // the key's shape), the dancer's contacts and layers, and the song's details.
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import { createEvaluator } from '../evaluate.ts';
 import { CONTACT_CONTROLS, POINTS, SCALARS, baseLayer, isMidJoint, isPointControl, roundTime } from '../format.ts';
@@ -95,7 +95,8 @@ function TimingFields({ dancer, apply }: { dancer: Dancer; apply: Apply }) {
 
 export function ControlPanel({ dance, dancer, control, time, apply }: { dance: Dance; dancer: Dancer; control: Control; time: number; apply: Apply }) {
   const local = roundTime(time - dancer.timeOffsetMs);
-  const rig = createEvaluator(dance, dancer, { additive: false }).rigAt(local);
+  const evaluator = useMemo(() => createEvaluator(dance, dancer, { additive: false }), [dance, dancer]);
+  const rig = evaluator.rigAt(local);
   const keys = (baseLayer(dancer).channels[control] ?? []) as AnyKey[];
   const key = keys.find(k => Math.abs(k.t - local) < 0.5);
   const point = isPointControl(control);

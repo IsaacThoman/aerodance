@@ -25,7 +25,7 @@ import { createHash } from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
 import { createWriteStream, existsSync, watch } from 'node:fs';
 import type { FSWatcher } from 'node:fs';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { pipeline } from 'node:stream/promises';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -80,13 +80,26 @@ export class Bridge {
     const stampOf = async () => createHash('sha1').update(await readFile(project.file)).digest('hex').slice(0, 16);
     const exists = () => DanceProject.exists(project.dir);
     let revision: number | null = exists() ? (await project.read()).revision : null, stamp = exists() ? await stampOf() : '';
+    // Cache the parsed dance for high-frequency endpoints (/api/frame, /api/media), invalidated on file stat change.
+    let cachedDance: { key: string; dance: Promise<Dance> } | null = null;
+    const readDance = async (): Promise<Dance> => {
+      const s = await stat(project.file, { bigint: true });
+      const key = `${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`;
+      if (cachedDance && cachedDance.key === key) return cachedDance.dance;
+      const dance = project.read();
+      const entry = { key, dance };
+      cachedDance = entry;
+      dance.catch(() => { if (cachedDance === entry) cachedDance = null; });
+      return dance;
+    };
     const broadcast = (data: unknown) => { for (const c of clients) c.write(`data: ${JSON.stringify(data)}\n\n`); };
-    const changed = async (next: number) => { revision = next; stamp = await stampOf(); broadcast({ revision, stamp }); };
+    const changed = async (next: number) => { cachedDance = null; revision = next; stamp = await stampOf(); broadcast({ revision, stamp }); };
     await mkdir(project.dir, { recursive: true });
     // dance.json is replaced by rename, so watch its folder.
     let timer: NodeJS.Timeout | null = null;
     const watcher: FSWatcher = watch(project.dir, (_, name) => {
       if (name !== 'dance.json') return;
+      cachedDance = null;
       if (timer) clearTimeout(timer);
       timer = setTimeout(async () => {
         try {
@@ -190,7 +203,7 @@ export class Bridge {
     }));
     api.get('/history', handle(() => project.log()));
     api.get('/media/:kind', handle(async (req, res) => {
-      const dance = await project.read();
+      const dance = await readDance();
       const kind = req.params.kind;
       const ref = kind === 'audio' ? dance.sources.audio?.path : kind === 'proxy' ? dance.sources.video?.proxy ?? dance.sources.video?.path
         : kind === 'video' ? dance.sources.video?.path : undefined;
@@ -198,7 +211,7 @@ export class Bridge {
       await new Promise<void>((resolve, reject) => res.sendFile(project.resolve(ref), { dotfiles: 'allow' }, e => e ? reject(e) : resolve()));
     }));
     api.get('/frame', handle(async (req, res) => {
-      const dance = await project.read(), video = dance.sources.video;
+      const dance = await readDance(), video = dance.sources.video;
       if (!video) { res.status(404).json({ error: 'No video' }); return; }
       const t = parseTime(String(req.query.t ?? '0'), dance), width = req.query.w ? Math.min(4096, Number(req.query.w)) : undefined;
       const videoMs = Math.max(0, Math.min(video.durationMs - 1, songToVideo(dance, t)));
@@ -215,7 +228,7 @@ export class Bridge {
       res.end(jpeg);
     }));
     api.get('/tracking/:id', handle(async (req, res) => {
-      const dance = await project.read(), source = dance.sources.tracking.find(t => t.id === req.params.id);
+      const dance = await readDance(), source = dance.sources.tracking.find(t => t.id === req.params.id);
       if (!source) { res.status(404).json({ error: 'No such tracking' }); return; }
       res.setHeader('Content-Type', 'application/octet-stream');
       res.end(await readFile(project.resolve(source.path)));

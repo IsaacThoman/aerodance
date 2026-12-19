@@ -6,7 +6,7 @@ import type { PointerEvent as ReactPointerEvent } from 'react';
 import { createEvaluator, keyTimes } from '../evaluate.ts';
 import { isMidJoint, roundTime } from '../format.ts';
 import type { Control, Dance, PointControl } from '../format.ts';
-import { LANDMARK_OF } from '../rig.ts';
+import { LANDMARK_OF, rigToLandmarks } from '../rig.ts';
 import { songToVideo } from '../time.ts';
 import type { TrackingData } from '../tracking.ts';
 import type { SongClock } from './clock.ts';
@@ -36,6 +36,17 @@ export default function VideoPane({ dance, clock, selection, onSelect, onPreview
   const [view, setView] = useState({ zoom: 1, cx: 0.5, cy: 0.5 });
   // The pose as keyed (no style), to line up with the video.
   const evaluators = useMemo(() => dance.dancers.map(d => createEvaluator(dance, d, { style: false })), [dance]);
+  const baseEvaluator = useMemo(() => {
+    const cache = new Map<number, ReturnType<typeof createEvaluator>>();
+    return (i: number) => {
+      let e = cache.get(i);
+      if (!e) { e = createEvaluator(dance, dance.dancers[i], { additive: false, contacts: false }); cache.set(i, e); }
+      return e;
+    };
+  }, [dance]);
+  const hollowByDancer = useMemo(() => dance.dancers.map(dancer =>
+    Object.entries(LANDMARK_OF).filter(([c]) => isMidJoint(c) && !(dancer.layers[0].channels[c]?.length)).map(([, j]) => j)), [dance]);
+  const ghostTimes = useMemo(() => showGhosts ? dance.dancers.map(d => keyTimes(d)) : [], [dance, showGhosts]);
   /**
    * A joint being dragged: where the pointer went down, the joint's offset from it (so grabbing
    * near a joint doesn't snap it to the pointer), the dancer-clock time it keys, and what layers
@@ -43,8 +54,9 @@ export default function VideoPane({ dance, clock, selection, onSelect, onPreview
    */
   const drag = useRef<{ dancer: string; control: PointControl; x: number; y: number; grab: { x: number; y: number }; t: number; extra: [number, number]; moved: boolean }
     | { pan: true; x: number; y: number; cx: number; cy: number } | null>(null);
-  const latest = useRef({ dance, evaluators, selection, showReference, showGhosts, view, size, soloSelected, tracking });
-  latest.current = { dance, evaluators, selection, showReference, showGhosts, view, size, soloSelected, tracking };
+  const latest = useRef({ dance, evaluators, hollowByDancer, ghostTimes, selection, showReference, showGhosts, view, size, soloSelected, tracking });
+  latest.current = { dance, evaluators, hollowByDancer, ghostTimes, selection, showReference, showGhosts, view, size, soloSelected, tracking };
+  const redraw = useRef<(forceSeek?: boolean) => void>(() => {});
   const frameAspect = dance.frame.width / dance.frame.height;
 
   useEffect(() => {
@@ -62,12 +74,12 @@ export default function VideoPane({ dance, clock, selection, onSelect, onPreview
     return { x: s.w / 2 - v.cx * w, y: s.h / 2 - v.cy * h, w, h, crop };
   };
 
-  // Draw every frame: the video follows the clock and the skeletons are redrawn.
+  // Draw on clock changes and state/prop updates; run rAF only while playing.
   useEffect(() => {
     let frame = 0, lastSeek = -1;
+    const stop = () => { if (frame) { cancelAnimationFrame(frame); frame = 0; } };
     const draw = () => {
-      frame = requestAnimationFrame(draw);
-      const { dance, evaluators, selection, showReference, showGhosts, size, soloSelected, tracking } = latest.current;
+      const { dance, evaluators, hollowByDancer, ghostTimes, selection, showReference, showGhosts, size, soloSelected, tracking } = latest.current;
       const t = clock.now(), el = video.current, c = canvas.current;
       if (el && dance.sources.video && el.readyState >= 1) {
         const target = songToVideo(dance, t) / 1000, rate = clock.rate * dance.sources.video.rate;
@@ -86,6 +98,7 @@ export default function VideoPane({ dance, clock, selection, onSelect, onPreview
       const g = c.getContext('2d')!;
       g.setTransform(dpr, 0, 0, dpr, 0, 0);
       g.clearRect(0, 0, size.w, size.h);
+      const aspect = dance.frame.width / dance.frame.height;
       const v = viewport(size, latest.current.view);
       if (!dance.sources.video) {
         g.fillStyle = '#0d2733'; g.fillRect(v.x, v.y, v.w, v.h);
@@ -99,7 +112,7 @@ export default function VideoPane({ dance, clock, selection, onSelect, onPreview
       dance.dancers.forEach((dancer, i) => {
         const color = DANCER_COLORS[i % DANCER_COLORS.length], selected = dancer.id === selection.dancer;
         if (showGhosts && selected) {
-          const times = keyTimes(dancer), local = t - dancer.timeOffsetMs;
+          const times = ghostTimes[i] ?? [], local = t - dancer.timeOffsetMs;
           const prev = [...times].reverse().find(k => k < local - 1), next = times.find(k => k > local + 1);
           for (const k of [prev, next]) if (k !== undefined) drawSkeleton(g, v, evaluators[i].landmarks(k + dancer.timeOffsetMs), { color, alpha: 0.25, scale: 0.8 });
         }
@@ -107,20 +120,34 @@ export default function VideoPane({ dance, clock, selection, onSelect, onPreview
         const live = reference?.data.poseAt(reference.slot, songToVideo(dance, t));
         if (live) drawSkeleton(g, v, live, { color: REFERENCE_COLOR, dashed: true, alpha: 0.85, scale: 0.8 });
         const control = selected && selection.control && LANDMARK_OF[selection.control as Exclude<PointControl, 'head'>];
-        const hollow = Object.entries(LANDMARK_OF).filter(([c]) => isMidJoint(c) && !(dancer.layers[0].channels[c]?.length)).map(([, j]) => j);
-        const landmarks = evaluators[i].landmarks(t);
-        drawSkeleton(g, v, landmarks, { color, label: dancer.id, alpha: soloSelected && !selected ? 0.4 : 1, hollow,
-          warn: stretchedBones(landmarks, dancer.body, dance.frame.width / dance.frame.height),
+        const rig = evaluators[i].rig(t);
+        const landmarks = rigToLandmarks(rig, dancer.body, aspect);
+        drawSkeleton(g, v, landmarks, { color, label: dancer.id, alpha: soloSelected && !selected ? 0.4 : 1, hollow: hollowByDancer[i],
+          warn: stretchedBones(landmarks, dancer.body, aspect),
           highlight: selection.control === 'head' && selected ? [] : control ? [control] : [], scale: selected ? 1.1 : 0.9 });
         if (selected && selection.control === 'head') {
-          const head = toCanvas(v, { x: evaluators[i].rig(t).points.head[0], y: evaluators[i].rig(t).points.head[1] });
+          const head = toCanvas(v, { x: rig.points.head[0], y: rig.points.head[1] });
           g.strokeStyle = '#fff'; g.lineWidth = 2.5; g.beginPath(); g.arc(head.x, head.y, 9, 0, Math.PI * 2); g.stroke();
         }
       });
     };
-    draw();
-    return () => cancelAnimationFrame(frame);
+    const tick = () => {
+      frame = 0;
+      draw();
+      if (clock.playing) frame = requestAnimationFrame(tick);
+    };
+    const sync = (forceSeek = false) => {
+      if (forceSeek) lastSeek = -1;
+      draw();
+      if (clock.playing) { if (!frame) frame = requestAnimationFrame(tick); }
+      else stop();
+    };
+    redraw.current = sync;
+    sync();
+    const unsub = clock.subscribe(() => sync());
+    return () => { unsub(); stop(); };
   }, [clock]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { redraw.current(); }, [dance, evaluators, hollowByDancer, ghostTimes, selection, showReference, showGhosts, view, size, soloSelected, tracking]);
 
   // Where a joint is on the page now, for scripted tests and tools (play.ts drag).
   useEffect(() => {
@@ -164,6 +191,7 @@ export default function VideoPane({ dance, clock, selection, onSelect, onPreview
       {dance.sources.video && (() => {
         const v = viewport();
         return <video ref={video} src="/api/media/proxy" muted playsInline preload="auto"
+          onLoadedMetadata={() => redraw.current(true)}
           style={{ left: v.x, top: v.y, width: v.w, height: v.h }} />;
       })()}
       <canvas ref={canvas} style={{ width: size.w, height: size.h }}
@@ -175,7 +203,7 @@ export default function VideoPane({ dance, clock, selection, onSelect, onPreview
             onSelect({ dancer: hit.dancer, control: hit.control });
             const i = dance.dancers.findIndex(d => d.id === hit.dancer), dancer = dance.dancers[i], songMs = clock.now();
             const shown = evaluators[i].rig(songMs).points[hit.control];
-            const base = createEvaluator(dance, dancer, { additive: false, contacts: false }).rig(songMs).points[hit.control];
+            const base = baseEvaluator(i).rig(songMs).points[hit.control];
             const at = toCanvas(viewport(), { x: shown[0], y: shown[1] });
             drag.current = { dancer: hit.dancer, control: hit.control, x: p.x, y: p.y, grab: { x: p.x - at.x, y: p.y - at.y },
               t: roundTime(songMs - dancer.timeOffsetMs), extra: [shown[0] - base[0], shown[1] - base[1]], moved: false };
