@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import express from 'express';
 import { chromium } from 'playwright';
+import { gpuFlags } from '../../../scripts/chromium.ts';
 import { bundleFixture, choreographyBytes, silentWav } from './fixtures/songBundle.ts';
 import type { BundleFixture } from './fixtures/songBundle.ts';
 import { menuLayout } from '../src/menu/layout.ts';
@@ -40,7 +41,9 @@ app.use(express.static('dist'));
 const server = app.listen(4173, '127.0.0.1');
 await new Promise((resolve) => server.once('listening', resolve));
 const graphics = process.env.UI_GPU === '1'
-  ? ['--enable-gpu', '--use-gl=angle', '--use-angle=gl', '--disable-gpu-sandbox', '--ignore-gpu-blocklist']
+  ? process.platform === 'linux'
+    ? ['--enable-gpu', '--use-gl=angle', '--use-angle=gl', '--disable-gpu-sandbox', '--ignore-gpu-blocklist']
+    : gpuFlags()
   : ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'];
 const browser = await chromium.launch({
   executablePath: process.env.CHROMIUM_PATH || undefined,
