@@ -242,35 +242,42 @@ export function RenderPipeline({
   // screen with the stage's tone mapping, and its defines are set the way OutputPass sets them.
   useEffect(() => {
     if (enabled) return undefined;
-    const { bloom, grade, output } = fx;
-    // Like the passes' own full-screen quad: positions and uvs only (normals change the program).
-    const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2).deleteAttribute('normal'));
-    const scene = new THREE.Scene().add(quad);
-    const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
-    const saved = { target: gl.getRenderTarget(), toneMapping: gl.toneMapping };
-    try {
-      gl.setRenderTarget(fx.composer.renderTarget1);
-      for (const material of [bloom.materialHighPassFilter, ...bloom.separableBlurMaterials, bloom.compositeMaterial, bloom.blendMaterial, grade.material]) {
-        quad.material = material;
+    // StrictMode can dispose the passes during effect replay. Only start the
+    // asynchronous shader work for a mount that survives that cleanup.
+    let alive = true;
+    queueMicrotask(() => {
+      if (!alive) return;
+      const { bloom, grade, output } = fx;
+      // Like the passes' own full-screen quad: positions and uvs only (normals change the program).
+      const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2).deleteAttribute('normal'));
+      const scene = new THREE.Scene().add(quad);
+      const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+      const saved = { target: gl.getRenderTarget(), toneMapping: gl.toneMapping };
+      try {
+        gl.setRenderTarget(fx.composer.renderTarget1);
+        for (const material of [bloom.materialHighPassFilter, ...bloom.separableBlurMaterials, bloom.compositeMaterial, bloom.blendMaterial, grade.material]) {
+          quad.material = material;
+          gl.compile(scene, camera);
+        }
+        gl.setRenderTarget(null);
+        gl.toneMapping = settings.toneMapping;
+        const defines: Record<string, string> = {};
+        if (THREE.ColorManagement.getTransfer(gl.outputColorSpace) === THREE.SRGBTransfer) defines.SRGB_TRANSFER = '';
+        const tone = OUTPUT_TONE_DEFINES[settings.toneMapping];
+        if (tone) defines[tone] = '';
+        output.material.defines = defines;
+        output.material.needsUpdate = true;
+        quad.material = output.material;
         gl.compile(scene, camera);
+      } catch (error) {
+        console.warn('[post] precompile failed:', error);
+      } finally {
+        gl.setRenderTarget(saved.target);
+        gl.toneMapping = saved.toneMapping;
+        quad.geometry.dispose();
       }
-      gl.setRenderTarget(null);
-      gl.toneMapping = settings.toneMapping;
-      const defines: Record<string, string> = {};
-      if (THREE.ColorManagement.getTransfer(gl.outputColorSpace) === THREE.SRGBTransfer) defines.SRGB_TRANSFER = '';
-      const tone = OUTPUT_TONE_DEFINES[settings.toneMapping];
-      if (tone) defines[tone] = '';
-      output.material.defines = defines;
-      output.material.needsUpdate = true;
-      quad.material = output.material;
-      gl.compile(scene, camera);
-    } catch (error) {
-      console.warn('[post] precompile failed:', error);
-    } finally {
-      gl.setRenderTarget(saved.target);
-      gl.toneMapping = saved.toneMapping;
-    }
-    return () => quad.geometry.dispose();
+    });
+    return () => { alive = false; };
   }, [fx, gl, enabled, settings]);
 
   useFrame((state, delta) => {
