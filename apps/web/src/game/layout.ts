@@ -45,10 +45,20 @@ export const GAME_CALIBRATION_CAMERA = {
   prev: { x: CALIBRATION_PICKER.x, y: CALIBRATION_PICKER.y, w: 80, h: CALIBRATION_PICKER.h },
   next: { x: CALIBRATION_PICKER.x + CALIBRATION_PICKER.w - 80, y: CALIBRATION_PICKER.y, w: 80, h: CALIBRATION_PICKER.h },
 };
-export const GAME_PAUSE_PANEL ={ x: 560, y: 250, w: 480, h: 420 };
-export const GAME_RESUME = { x: 610, y: 340, w: 380, h: 84 };
-export const GAME_RESTART = { x: 610, y: 444, w: 380, h: 84 };
-export const GAME_QUIT = { x: 610, y: 548, w: 380, h: 84 };
+// Minigames share the pause controls, with no move setting.
+function pauseLayout(song: boolean) {
+  const panel = { x: 560, y: song ? 242 : 250, w: 480, h: song ? 508 : 420 };
+  const row = (i: number) => ({ x: 610, y: panel.y + 90 + (song ? 100 : 104) * i, w: 380, h: 84 });
+  return {
+    GAME_PAUSE_PANEL: panel,
+    GAME_RESUME: row(0),
+    GAME_RESTART: row(1),
+    GAME_MOVE_CUES: row(2),
+    GAME_QUIT: row(song ? 3 : 2),
+  };
+}
+const songPause = pauseLayout(true), minigamePause = pauseLayout(false);
+export const { GAME_PAUSE_PANEL, GAME_RESUME, GAME_RESTART, GAME_MOVE_CUES, GAME_QUIT } = songPause;
 // Results: the scoreboard down the left (the stage and its winner on the right). The winner
 // large on top, `top` tall, then a `row` per other player and `pad` under them; a solo round
 // has its judgements, `stats` tall, instead. Play again and Song select sit side by side under
@@ -82,7 +92,8 @@ export interface CastLayout { rows: Rect[]; auto: Rect; dance: Rect; }
 /** Player i's row on the dancers screen, with this many players (four by default). */
 export const castRow = (i: number, players = 4) => gameLayout().castRow(i, players);
 
-export function gameLayout(width = 1600) {
+export function gameLayout(width = 1600, round: 'song' | 'minigame' = 'song') {
+  const pause = round === 'song' ? songPause : minigamePause;
   const dx = (width - 1600) / 2;
   const compact = width === 1200;
   const centered = <T extends { x: number }>(shape: T): T => ({ ...shape, x: shape.x + dx });
@@ -117,9 +128,10 @@ export function gameLayout(width = 1600) {
     GAME_CALIBRATION_CARD: centered(GAME_CALIBRATION_CARD),
     GAME_CALIBRATION_PROGRESS: centered(GAME_CALIBRATION_PROGRESS),
     GAME_CALIBRATION_CAMERA: { prev: centered(GAME_CALIBRATION_CAMERA.prev), next: centered(GAME_CALIBRATION_CAMERA.next) },
-    GAME_PAUSE_PANEL: centered(GAME_PAUSE_PANEL),
-    GAME_RESUME: centered(GAME_RESUME),
-    GAME_RESTART: centered(GAME_RESTART),
-    GAME_QUIT: centered(GAME_QUIT),
+    GAME_PAUSE_PANEL: centered(pause.GAME_PAUSE_PANEL),
+    GAME_RESUME: centered(pause.GAME_RESUME),
+    GAME_RESTART: centered(pause.GAME_RESTART),
+    GAME_MOVE_CUES: centered(pause.GAME_MOVE_CUES),
+    GAME_QUIT: centered(pause.GAME_QUIT),
   };
 }

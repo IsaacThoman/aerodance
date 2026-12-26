@@ -206,6 +206,29 @@ the group selects that channel.
 You can also edit `dance.json` by hand; `dance show` validates it, and the Studio picks up the
 change. Keep `revision` as it is: the next `apply` builds on it.
 
+### Upcoming moves in the game
+
+The game shows a preview of each followed dancer, timed to the song. To choose the
+poses and add short instructions, put a note at the **instant to hit the pose**.
+The game supplies the lead time. For example, to cue two moves four beats apart,
+add these operations to a patch for a project with a beat grid.
+
+```json
+[
+  {"op":"marker", "kind":"note", "t":"b9", "label":"cue: Reach up"},
+  {"op":"marker", "kind":"note", "t":"b13", "label":"cue: Step out"}
+]
+```
+
+One or more nonempty `cue:` notes in the playable range give you full control of the
+sequence. Leave at least one second between them. Closer notes are skipped, and the
+display shortens long titles. A cue uses the same human pose and scoring exclusions
+as the game, even with a separate character performance. Pick instants when the limbs
+are easy to see. Check the direction in the mirrored stage view.
+
+Without cue notes, the game finds distinct accents in the movement and shows them
+without labels. Phrase names, beat markers and ordinary notes stay out of the preview.
+
 ## Looking
 
 `frames` renders one PNG with a row per time and a cell per view (a single view wraps into a grid):
