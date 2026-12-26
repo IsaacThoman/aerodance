@@ -83,9 +83,9 @@ const centre = (s: Shape) => ({ x: s.x + (s.w ?? 0) / 2, y: s.y + (s.h ?? 0) / 2
  * depends on whether it has Minigames, and a minigame's preview on how many option rows it has
  * (the canvas reports both).
  */
-const layoutsAt = (width: number, minigames: boolean, minigameOptions: number): Record<string, Record<string, unknown>> => ({
+const layoutsAt = (width: number, minigames: boolean, minigameOptions: number, inMinigame = false): Record<string, Record<string, unknown>> => ({
   menu: { ...menuLayout, ...menuLayout.menuLayout(width, true, minigames) },
-  game: { ...gameLayout, ...gameLayout.gameLayout(width) },
+  game: { ...gameLayout, ...gameLayout.gameLayout(width, inMinigame ? 'minigame' : 'song') },
   walk: { ...walkLayout, ...walkLayout.walkLayout(width) },
   minigames: { ...minigameLayout, ...minigameLayout.minigameLayout(width, minigameOptions) },
 });
@@ -94,8 +94,8 @@ const layoutsAt = (width: number, minigames: boolean, minigameOptions: number): 
  * The design-unit point a target names: "x,y", "[module.]EXPORT[.key...]" (functions take the
  * numbers after them as arguments).
  */
-function resolveTarget(target: string, width = 1600, minigames = false, minigameOptions = 0) {
-  const layouts = layoutsAt(width, minigames, minigameOptions);
+function resolveTarget(target: string, width = 1600, minigames = false, minigameOptions = 0, inMinigame = false) {
+  const layouts = layoutsAt(width, minigames, minigameOptions, inMinigame);
   const point = /^(-?[\d.]+),(-?[\d.]+)$/.exec(target);
   if (point) return { x: Number(point[1]), y: Number(point[2]) };
   let parts = target.split('.');
@@ -243,12 +243,12 @@ async function daemon(options: Options) {
     const frame = await page.locator('.canvas-frame').boundingBox();
     if (!frame) throw Error('No .canvas-frame on this page; use --locator');
     const design = displayDesign(frame.width, frame.height);
-    const { minigames, options } = await page.evaluate(() => {
+    const { minigames, options, inMinigame } = await page.evaluate(() => {
       const data = document.querySelector<HTMLElement>('.canvas-frame canvas')?.dataset;
       // (The rows: a per-player setting lists a value for each player but is one row.)
-      return { minigames: data?.menuMinigames === 'true', options: data?.minigameOptionRows ? Number(data.minigameOptionRows) : data?.minigameOptions ? data.minigameOptions.split('|').length : 0 };
+      return { inMinigame: !!data?.minigamePhase, minigames: data?.menuMinigames === 'true', options: data?.minigameOptionRows ? Number(data.minigameOptionRows) : data?.minigameOptions ? data.minigameOptions.split('|').length : 0 };
     });
-    const { x, y } = resolveTarget(target, design.w, minigames, options);
+    const { x, y } = resolveTarget(target, design.w, minigames, options, inMinigame);
     return { x: frame.x + (x / design.w) * frame.width, y: frame.y + (y / design.h) * frame.height };
   };
   const shutdown = async () => {

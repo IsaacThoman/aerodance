@@ -20,6 +20,9 @@ import { getMixer } from '../audio/mixer.ts';
 import { leadOf } from '../../../../packages/pose/song.ts';
 import { gameLayout, PLAYER_HUD_TOP, playerHudX } from './layout.ts';
 import { displayDesign } from '../display.ts';
+import { createMoveCues } from './moveCues.ts';
+import { drawMovePreview, drawMoveSample, loadMoveMode, MODE_NAMES, moveLayout, movesAt, stepMoveMode } from './movePreview.ts';
+import type { MovePreview } from './movePreview.ts';
 import MirrorDancers from './MirrorDancers.tsx';
 import type { MirrorView } from './MirrorDancers.tsx';
 
@@ -34,10 +37,10 @@ import type { MirrorView } from './MirrorDancers.tsx';
  *              (or Start now)
  *   countdown  3, 2, 1 from the song's scheduled start
  *   playing    each player's score, combo and judgements in the top corners, the mirror
- *              (every player's live character as a cutout, top centre; MirrorDancers), the
- *              song's progress, and a pause button (Escape, a hidden tab, or an interruption:
+ *              (every player's live character as a cutout, top centre; MirrorDancers), a
+ *              preview of the next move, and a pause button (Escape, a hidden tab, or an interruption:
  *              a phone call taking the audio, or iOS taking the camera; interruptions.ts)
- *   paused     Resume (with a fresh countdown), Restart, Song select, and why the song can't
+ *   paused     Resume (with a fresh countdown), Restart, Move cues, Song select, and why the song can't
  *              go on yet: the audio didn't start again, or the camera is muted
  *   results    hands the overlay to ResultsScreen
  *
@@ -77,7 +80,7 @@ const MIRROR_BY_WIDTH: Record<number, ReturnType<typeof gameLayout>['GAME_MIRROR
   1200: gameLayout(1200).GAME_MIRROR,
 };
 const GAME_DATA_KEYS = [
-  'gamePhase', 'gameReady', 'gameCountdown', 'gameTimeMs', 'gameScores',
+  'gamePhase', 'gameReady', 'gameCountdown', 'gameTimeMs', 'gameScores', 'gameMoveCues', 'gameCueMs', 'gameCueDancers',
   'gameCalibrationProgress', 'gameCalibrationPlayers', 'gameCalibrationPreview', 'gameCalibrationVideo',
   'gameCameraStatus', 'gameCameraModel', 'gameCameraMessage', 'gameCameraInterrupted', 'gamePairing',
 ] as const;
@@ -146,12 +149,18 @@ export default function GameScreen({ visible = false, session, camera: source, o
   const gl = useThree((state) => state.gl);
   const size = useThree((state) => state.size);
   const designW = displayDesign(size.width, size.height).w;
-  const { GAME_CALIBRATION_CAMERA, GAME_CALIBRATION_CARD, GAME_CALIBRATION_PREVIEW, GAME_MIRROR, GAME_PAUSE, GAME_PAUSE_PANEL, GAME_QUIT, GAME_READY_BACK, GAME_READY_START, GAME_RESTART, GAME_RESUME } = useMemo(() => gameLayout(designW), [designW]);
+  const { GAME_CALIBRATION_CAMERA, GAME_CALIBRATION_CARD, GAME_CALIBRATION_PREVIEW, GAME_MIRROR, GAME_MOVE_CUES, GAME_PAUSE, GAME_PAUSE_PANEL, GAME_QUIT, GAME_READY_BACK, GAME_READY_START, GAME_RESTART, GAME_RESUME } = useMemo(() => gameLayout(designW), [designW]);
+  const [moveMode, setMoveMode] = useState(loadMoveMode);
+  const showMoves = moveMode !== 'off';
+  const cues = useMemo(() => session && showMoves ? createMoveCues(session.bundle, session.cast) : [], [session, showMoves]);
+  const moveLane = useMemo(() => moveLayout(designW, session?.cast ?? []), [designW, session]);
+  const changeMoves = (dir: number) => setMoveMode(stepMoveMode(moveMode, dir));
   const props = useRef({ visible, session, source, onQuit, onRetry });
   props.current = { visible, session, source, onQuit, onRetry };
   const st = useRef<{
     alpha: number;
     popups: Popup[];
+    moves: MovePreview[];
     reported: Record<string, string>;
     drawn: string;
     lastSnapshot: unknown;
@@ -161,6 +170,7 @@ export default function GameScreen({ visible = false, session, camera: source, o
   }>({
     alpha: 0,
     popups: [],
+    moves: [],
     reported: {},
     drawn: '',
     lastSnapshot: null,
@@ -199,7 +209,12 @@ export default function GameScreen({ visible = false, session, camera: source, o
       if (ph === 'countdown' || ph === 'playing') return [{ id: 'pause', circle: GAME_PAUSE, nav: false }];
       if (ph === 'paused') {
         const corner = glassCorner(GAME_RESUME.h);
-        return [{ id: 'resume', rect: GAME_RESUME, corner, primary: true }, { id: 'restart', rect: GAME_RESTART, corner }, { id: 'quit', rect: GAME_QUIT, corner }];
+        return [
+          { id: 'resume', rect: GAME_RESUME, corner, primary: true },
+          { id: 'restart', rect: GAME_RESTART, corner },
+          { id: 'moves', rect: GAME_MOVE_CUES, corner },
+          { id: 'quit', rect: GAME_QUIT, corner },
+        ];
       }
       return [];
     },
@@ -210,11 +225,17 @@ export default function GameScreen({ visible = false, session, camera: source, o
       else if (wdg.id === 'pause') session?.pause();
       else if (wdg.id === 'resume') session?.resume();
       else if (wdg.id === 'restart' || wdg.id === 'retry') p.onRetry?.();
+      else if (wdg.id === 'moves') changeMoves(1);
       else if (wdg.id === 'quit') p.onQuit?.();
       else if (wdg.id === 'skip') session?.continueWithoutCamera();
       else if (wdg.id === 'start-camera') camera.start();
       else if (calibrating()) camera.activate(wdg);
       s.invalidate();
+    },
+    onStep: (wdg, dir) => {
+      if (wdg.id !== 'moves') return false;
+      changeMoves(dir);
+      return true;
     },
     onKey: (e, s) => {
       if (!live() || e.repeat) return;
@@ -291,6 +312,15 @@ export default function GameScreen({ visible = false, session, camera: source, o
       const camInterrupted = camera.interrupted();
       const pairingCode = calibration ? camera.pairing()?.code ?? '' : '';
 
+      // The same display clock as the coaches. Extend it back through the count-in,
+      // skipping cues already danced before a pause.
+      const timeMs = session.player?.timeMs();
+      const resumeMs = session.resumeFromMs();
+      const moveTime = ph === 'countdown' ? resumeMs - session.countdownMs() : timeMs;
+      st.moves = cues.length && moveTime !== undefined && (ph === 'playing' || ph === 'countdown')
+        ? movesAt(cues, moveTime, resumeMs, moveLane.travel) : [];
+      const cue = st.moves[0]?.cue;
+
       // Only invalidate the 2D HUD canvas when rendered state changes (or animating).
       let drawKey: string;
       if (calibration) {
@@ -318,6 +348,8 @@ export default function GameScreen({ visible = false, session, camera: source, o
           : '';
         drawKey = `${ph}~${tracked}~${scoreComboStr}~${readinessStr}${pauseExtra}`;
       }
+      if (cue) drawKey += `~${cue.timeMs}~${Math.floor(st.moves[0].ageMs / 33)}`;
+      if (ph === 'paused') drawKey += `~${moveMode}`;
       if (drawKey !== st.drawn) {
         st.drawn = drawKey;
         s.invalidate();
@@ -328,7 +360,10 @@ export default function GameScreen({ visible = false, session, camera: source, o
       syncDataset(dataset, reported, 'gamePhase', ph);
       syncDataset(dataset, reported, 'gameReady', String(live()));
       syncDataset(dataset, reported, 'gameCountdown', ph === 'countdown' ? String(Math.ceil(session.countdownMs() / 1000)) : '');
-      syncDataset(dataset, reported, 'gameTimeMs', session.player ? String(Math.round(session.player.timeMs())) : '');
+      syncDataset(dataset, reported, 'gameTimeMs', timeMs !== undefined ? String(Math.round(timeMs)) : '');
+      syncDataset(dataset, reported, 'gameMoveCues', moveMode);
+      syncDataset(dataset, reported, 'gameCueMs', cue ? String(cue.timeMs) : '');
+      syncDataset(dataset, reported, 'gameCueDancers', cue ? cue.poses.map(p => p.dancer).join('|') : '');
       syncDataset(dataset, reported, 'gameScores', scoresStr);
       syncDataset(dataset, reported, 'gameCalibrationProgress', calProgress);
       syncDataset(dataset, reported, 'gameCalibrationPlayers', calPlayers);
@@ -381,7 +416,7 @@ export default function GameScreen({ visible = false, session, camera: source, o
 
       if (ph === 'results') return; // ResultsScreen owns every completed round.
 
-      // During the song: the players' scores, judgements and the song's progress.
+      // During the song: the players' scores, judgements and the upcoming move.
       const scores = session.scorer.results();
       const readiness = session.readiness();
       const tracked = tracking(session);
@@ -389,6 +424,7 @@ export default function GameScreen({ visible = false, session, camera: source, o
         drawPlayerHud(g, id, session.playerCount, leadOf(session.cast, session.cast[id]), scores[id], readiness[id], st.popups, now, tracked, s.w);
       }
       if (tracked) drawMirror(g, GAME_MIRROR);
+      if (st.moves.length) drawMovePreview(g, moveLane, st.moves, moveMode);
       if (ph !== 'paused') {
         // Just the icon, light grey at the top of the mirror (white when hovered).
         const hover = h.pause ?? 0;
@@ -427,14 +463,22 @@ export default function GameScreen({ visible = false, session, camera: source, o
         drawCaps(g, 'PAUSED', s.w / 2, GAME_PAUSE_PANEL.y + 46, { size: 30, align: 'center' });
         drawGlassButton(g, GAME_RESUME, { label: 'Resume', icon: 'play', hover: h.resume ?? 0, press: press('resume') });
         drawGlassButton(g, GAME_RESTART, { label: 'Restart', icon: 'replay', hover: h.restart ?? 0, press: press('restart') });
+        const sample = cues.find(cue => cue.timeMs >= session.resumeFromMs());
+        drawGlassButton(g, GAME_MOVE_CUES, {
+          label: 'Move cues', sub: MODE_NAMES[moveMode], icon: 'dancer', chevron: true, hover: h.moves ?? 0, press: press('moves'),
+          reserve: sample ? 104 : 0,
+          content: sample ? (ctx, rect) => drawMoveSample(ctx, rect, moveLane, sample, moveMode) : undefined,
+        });
         drawGlassButton(g, GAME_QUIT, { label: 'Song select', icon: 'list', hover: h.quit ?? 0, press: press('quit') });
         // Under it, why the song can't go on yet: a call still has the audio, or iOS the camera.
         let y = GAME_PAUSE_PANEL.y + GAME_PAUSE_PANEL.h + 44;
-        if (session.waitingForAudio && getMixer().ctx.state !== 'running') {
+        const waiting = session.waitingForAudio && getMixer().ctx.state !== 'running';
+        if (waiting) {
           drawShadowText(g, 'Waiting for the audio…', s.w / 2, y, { size: 24, weight: 700, align: 'center' });
           y += 44;
         }
         if (usesCamera(session) && camera.interrupted()) drawCameraInterrupted(g, camera, p.source.view.status, y, s.w);
+        else if (sample && !waiting) drawShadowText(g, 'Match the pose when its dot reaches the ring.', s.w / 2, y, { size: 24, align: 'center' });
       }
     },
   });

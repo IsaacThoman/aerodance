@@ -87,7 +87,7 @@ export default function MinigameScreen({ visible = false, session, camera: sourc
   const gl = useThree((state) => state.gl);
   const size = useThree((state) => state.size);
   const width = displayDesign(size.width, size.height).w;
-  const g16 = gameLayout(width);
+  const g16 = gameLayout(width, 'minigame');
   const mg = minigameLayout(width);
   const props = useRef({ visible, session, source, onQuit, onRetry });
   props.current = { visible, session, source, onQuit, onRetry };

@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import express from 'express';
 import { chromium } from 'playwright';
+import { gpuFlags } from '../../../scripts/chromium.ts';
 import { bundleFixture, choreographyBytes, silentWav } from './fixtures/songBundle.ts';
 import type { BundleFixture } from './fixtures/songBundle.ts';
 import { menuLayout } from '../src/menu/layout.ts';
@@ -25,7 +26,7 @@ const mode = process.env.UI_ASPECT === 'standard' ? 'standard' : 'widescreen';
 const design = DISPLAY_MODES[mode];
 const viewport = mode === 'standard' ? { width: 1024, height: 768 } : { width: 1280, height: 800 };
 const { ASPECT, BACK: MENU_BACK, FULLSCREEN, MINUS, PLAYERS_BACK, PLAYERS_GO, PLUS, START, STATS } = menuLayout(design.w);
-const { BACK, CAST_AUTO, DANCE, DANCERS, GAME_CALIBRATION_PREVIEW, GAME_PAUSE, GAME_QUIT, GAME_RESUME, SCROLLBAR, castRow, rowRect } = gameLayout(design.w);
+const { BACK, CAST_AUTO, DANCE, DANCERS, GAME_CALIBRATION_PREVIEW, GAME_MOVE_CUES, GAME_PAUSE, GAME_QUIT, GAME_RESUME, SCROLLBAR, castRow, rowRect } = gameLayout(design.w);
 
 /** A layout rect or circle, or a widget with a rect, in design units. */
 type Shape = Rect | Circle | { rect: Rect };
@@ -40,7 +41,9 @@ app.use(express.static('dist'));
 const server = app.listen(4173, '127.0.0.1');
 await new Promise((resolve) => server.once('listening', resolve));
 const graphics = process.env.UI_GPU === '1'
-  ? ['--enable-gpu', '--use-gl=angle', '--use-angle=gl', '--disable-gpu-sandbox', '--ignore-gpu-blocklist']
+  ? process.platform === 'linux'
+    ? ['--enable-gpu', '--use-gl=angle', '--use-angle=gl', '--disable-gpu-sandbox', '--ignore-gpu-blocklist']
+    : gpuFlags()
   : ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'];
 const browser = await chromium.launch({
   executablePath: process.env.CHROMIUM_PATH || undefined,
@@ -461,12 +464,16 @@ try {
   await until({ songScreen: 'preview', songReady: 'true' }, 30000);
   await click(DANCE);
   // Both ghosts are tracked, so the countdown starts by itself.
-  await until({ gamePhase: 'countdown' }, 30000);
-  await until({ gamePhase: 'playing' }, 10000);
+  await until({ gamePhase: 'countdown', gameMoveCues: 'silhouettes', gameCueDancers: '0|1' }, 30000);
+  await until({ gamePhase: 'playing', gameCueMs: /^\d+$/, gameCueDancers: '0|1' }, 10000);
   await page.waitForTimeout(2000);
+  await shot('game-cues');
   await click(GAME_PAUSE);
-  await until({ gamePhase: 'paused' }, 5000);
+  await until({ gamePhase: 'paused', gameCueMs: '', gameCueDancers: '' }, 5000);
   const pausedAt = Number((await data()).gameTimeMs);
+  await click(GAME_MOVE_CUES);
+  await until({ gameMoveCues: 'guides' }, 5000);
+  await shot('game-cues-paused');
   await page.setViewportSize(mode === 'standard' ? { width: 1280, height: 800 } : { width: 1024, height: 768 });
   await until({ displayMode: mode === 'standard' ? 'widescreen' : 'standard', gamePhase: 'paused' });
   assert.deepEqual(await page.locator('canvas').evaluate((c) => [(c as HTMLCanvasElement).width, (c as HTMLCanvasElement).height]), [640, 480]);
@@ -476,8 +483,9 @@ try {
   await page.waitForTimeout(1000);
   assert.equal(Number((await data()).gameTimeMs), pausedAt, 'the song holds while paused');
   await click(GAME_RESUME);
-  await until({ gamePhase: 'countdown' }, 5000);
-  await until({ gamePhase: 'playing' }, 10000);
+  await until({ gamePhase: 'countdown', gameMoveCues: 'guides', gameCueDancers: '0|1' }, 5000);
+  assert.ok(Number((await data()).gameCueMs) >= pausedAt, 'the count-in skips earlier moves');
+  await until({ gamePhase: 'playing', gameMoveCues: 'guides' }, 10000);
   await shot('game-playing');
   await until({ gamePhase: 'results' }, 90000);
   await shot('game-results');
@@ -485,9 +493,17 @@ try {
   assert.equal(scores.length, 2);
   for (const score of scores) assert.ok(score > 850000, `the ghost copies the routine: ${score}`);
   await click(resultsRetry(2));
-  await until({ gamePhase: 'countdown' }, 30000);
+  await until({ gamePhase: 'countdown', gameMoveCues: 'guides' }, 30000);
   await click(GAME_PAUSE);
   await until({ gamePhase: 'paused' }, 5000);
+  await click(GAME_MOVE_CUES);
+  await until({ gameMoveCues: 'off' }, 5000);
+  await click(GAME_RESUME);
+  await until({ gamePhase: 'playing', gameMoveCues: 'off', gameCueDancers: '', gameCueMs: '' }, 10000);
+  await click(GAME_PAUSE);
+  await until({ gamePhase: 'paused' }, 5000);
+  await click(GAME_MOVE_CUES);
+  await until({ gameMoveCues: 'silhouettes' }, 5000);
   await click(GAME_QUIT);
   await until({ songScreen: 'list', songReady: 'true' }, 10000);
   assert.equal((await data()).gamePhase, undefined);
@@ -506,7 +522,7 @@ try {
   await until({ songCast: '0|1|1|1' });
   await shot('dancers-4p-ghost');
   await click(DANCE);
-  await until({ gamePhase: 'playing' }, 30000);
+  await until({ gamePhase: 'playing', gameCueDancers: '0|1', gameMoveCues: 'silhouettes' }, 30000);
   await page.waitForTimeout(2000);
   await shot('game-playing-4p');
   await until({ gamePhase: 'results', resultsScreen: 'stage' }, 90000);
