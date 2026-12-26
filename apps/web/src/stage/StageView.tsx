@@ -236,6 +236,9 @@ function Precompile({ onReady, id }: { onReady: ReadyHandler; id: StageId }) {
     };
     const upload = (begin: number) => asStage(() => {
       while (uploaded < drawables.length && performance.now() - begin < PREPARE_BUDGET_MS) {
+        // PCF samplers need a depth texture on the very first draw. Refresh the
+        // full shadow map in the shadows phase once every caster is visible.
+        if (shadows && uploaded === 0) gl.shadowMap.needsUpdate = true;
         const chunk = new Set(drawables.slice(uploaded, uploaded + UPLOAD_CHUNK));
         uploaded += UPLOAD_CHUNK;
         // Everything else hidden, and the chunk drawn even out of view (the camera moves).
@@ -279,7 +282,8 @@ function Precompile({ onReady, id }: { onReady: ReadyHandler; id: StageId }) {
       }
       frame = requestAnimationFrame(step);
     };
-    step();
+    // Let StrictMode clean up its first mount before starting any GPU programs.
+    queueMicrotask(step);
     return () => {
       alive = false;
       cancelAnimationFrame(frame);

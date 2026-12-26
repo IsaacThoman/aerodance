@@ -84,6 +84,13 @@ try {
   });
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
+  // WebGL reports invalid warm-up draws and queries as console warnings.
+  page.on('console', (message) => {
+    const text = message.text();
+    if (/GL_INVALID_OPERATION: glDraw.*Mismatch between texture format and sampler type|GL_INVALID_VALUE: glGetProgramiv: Program object expected/.test(text)) {
+      errors.push(text);
+    }
+  });
   // Keep empty-catalog coverage independent of installed authored songs.
   await page.route('**/songs/manifest.json', (route) => route.fulfill({
     contentType: 'application/json', body: JSON.stringify({ version: 1, songs: [] }),
